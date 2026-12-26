@@ -1,0 +1,351 @@
+from __future__ import annotations
+
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from litearm_station.config import (
+    ArmConfig,
+    CameraConfig,
+    Credentials,
+    StationConfig,
+    load_station_config,
+    save_station_config,
+)
+from litearm_station.drivers.fake import FakeArmDriver
+from litearm_station.gui.service import StationService
+from litearm_station.platform_client import PlatformApiError
+from litearm_station.station.errors import RunnerError
+
+
+class FakePlatformClient:
+    def __init__(self) -> None:
+        self.devices: dict[str, dict] = {}
+        self.heartbeats: list[str | None] = []
+        self.lease_session: str | None = None
+        self.released: list[str] = []
+        self.fail_heartbeat: Exception | None = None
+
+    def register_device(self, serial, *, name=None, model=None, firmware_version=None,
+                        sdk_version=None, capabilities=None, idempotency_key=None):
+        existing = next((d for d in self.devices.values() if d["serial"] == serial), None)
+        device = existing or {"id": f"dev_{len(self.devices) + 1}", "serial": serial, "status": "OFFLINE"}
+        device.update({"name": name or serial, "capabilities": capabilities})
+        self.devices[device["id"]] = device
+        return dict(device)
+
+    def acquire_lease(self, device_id, session_id, *, ttl_seconds=None):
+        if self.lease_session and self.lease_session != session_id:
+            raise PlatformApiError(409, "conflict", "Device is controlled by another session")
+        self.lease_session = session_id
+        return {"device_id": device_id, "session_id": session_id}
+
+    def heartbeat(self, device_id, *, status=None, firmware_version=None, sdk_version=None, capabilities=None):
+        if self.fail_heartbeat is not None:
+            raise self.fail_heartbeat
+        self.heartbeats.append(status)
+        return {"id": device_id, "status": status}
+
+    def release_lease(self, device_id, session_id):
+        self.released.append(session_id)
+        if self.lease_session == session_id:
+            self.lease_session = None
+        return {"device_id": device_id, "session_id": session_id, "released": True}
+
+    def me(self):
+        return {"tenant": {"slug": "demo"}, "key": {"prefix": "lta_xxx", "scopes": ["devices:read"]}}
+
+    def all_devices(self, *, limit=100):
+        return list(self.devices.values())
+
+
+def make_cfg() -> StationConfig:
+    cfg = StationConfig()
+    cfg.robot.id = "dev_1"
+    cfg.robot.serial = "LA4-A-001"
+    cfg.robot.name = "Test Arm"
+    cfg.arms["follower_l"] = ArmConfig(
+        port="/dev/ttyACM0", home=[0.1, -0.2, 0.3, 0.0, 0.2, -0.1, 0.0]
+    )
+    cfg.driver.mode = "fake"
+    cfg.station.control_hz = 50.0
+    cfg.station.max_speed = 0.5
+    cfg.station.heartbeat_interval_s = 0.05
+    cfg.station.lease_ttl_s = 0.2
+    cfg.station.heartbeat_timeout_s = 0.3
+    cfg.station.bounce_span = [0.10, 0.20, 0.16, 0.15, 0.10, 0.10, 0.16]
+    cfg.station.ready_center = [0.44, 0.0, 0.36]
+    cfg.cameras["overhead"] = CameraConfig(device="", role="overhead")
+    return cfg
+
+
+class ServiceTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self._old_home = os.environ.get("LITEARM_HOME")
+        os.environ["LITEARM_HOME"] = self._tmp.name
+        self.tmp = Path(self._tmp.name)
+        self.cfg = make_cfg()
+        self.creds = Credentials(api_key="lta_key", api_url="https://platform.test")
+
+    def tearDown(self) -> None:
+        if self._old_home is None:
+            os.environ.pop("LITEARM_HOME", None)
+        else:
+            os.environ["LITEARM_HOME"] = self._old_home
+        self._tmp.cleanup()
+
+    def _service(self, **kwargs) -> StationService:
+        client = kwargs.pop("client", None) or FakePlatformClient()
+        driver = kwargs.pop("driver", None) or FakeArmDriver(max_joint_speed=0.5)
+        kwargs.setdefault("policy_factory", lambda: (lambda obs: np.zeros(7)))
+        return StationService(
+            self.cfg,
+            self.creds,
+            cfg_path=self.tmp / "station.yaml",
+            creds_path=self.tmp / "credentials",
+            client=client,
+            driver=driver,
+            **kwargs,
+        )
+
+    def test_start_stop_home_reset_estop_and_snapshot(self) -> None:
+        client = FakePlatformClient()
+        driver = FakeArmDriver(max_joint_speed=0.5)
+        svc = self._service(client=client, driver=driver)
+        svc.start()
+        try:
+            snap = svc.snapshot()
+            self.assertEqual(snap["t"], "state")
+            self.assertEqual(snap["station"]["state"], "idle")
+            self.assertEqual(len(snap["station"]["q"]), 7)
+            self.assertEqual(len(snap["station"]["limits"]["span"]), 7)
+            self.assertTrue(snap["platform"]["online"])
+            self.assertEqual(snap["platform"]["serial"], "LA4-A-001")
+            self.assertTrue(snap["platform"]["lease_expires_at"].endswith("Z"))
+            self.assertEqual(snap["cameras"], ["overhead"])
+
+            res = svc.command("start")
+            self.assertTrue(res["ok"], res)
+            time.sleep(0.15)
+            self.assertEqual(svc.snapshot()["station"]["state"], "running")
+            self.assertGreater(svc.snapshot()["station"]["ticks"], 0)
+            self.assertGreater(len(driver.commands), 0)
+
+            res = svc.command("stop")
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(svc.snapshot()["station"]["state"], "safe_stop")
+            self.assertIn("safe_stop", svc.snapshot()["station"]["state"])
+
+            self.assertTrue(svc.command("home")["ok"])
+            self.assertEqual(svc.snapshot()["station"]["state"], "idle")
+            self.assertTrue(svc.command("reset")["ok"])
+            self.assertTrue(svc.command("start")["ok"])
+            time.sleep(0.1)
+            self.assertTrue(svc.command("estop")["ok"])
+            snap = svc.snapshot()
+            self.assertEqual(snap["station"]["state"], "safe_stop")
+            self.assertIn("estop", snap["station"]["reason"])
+        finally:
+            result = svc.shutdown()
+        self.assertEqual(result["exit_code"], 0)
+        self.assertIn("BUSY", client.heartbeats)
+        self.assertEqual(client.heartbeats[-1], "OFFLINE")
+        self.assertIsNone(client.lease_session)
+        self.assertEqual(len(client.released), 1)
+
+    def test_unknown_action_raises(self) -> None:
+        svc = self._service()
+        svc.start()
+        try:
+            with self.assertRaises(ValueError):
+                svc.command("dance")
+        finally:
+            svc.shutdown()
+
+    def test_dry_run_rejects_motion_but_reads_joints(self) -> None:
+        driver = FakeArmDriver(read_only=True)
+        svc = self._service(driver=driver, dry_run=True)
+        svc.start()
+        try:
+            time.sleep(0.1)
+            for action in ("start", "stop", "home", "reset"):
+                res = svc.command(action)
+                self.assertFalse(res["ok"], action)
+                self.assertIn("dry-run", res["message"])
+            self.assertEqual(driver.commands, [])
+            snap = svc.snapshot()
+            self.assertTrue(snap["station"]["dry_run"])
+            self.assertTrue(snap["station"]["driver"]["read_only"])
+            self.assertFalse(snap["platform"]["online"])
+        finally:
+            svc.shutdown()
+
+    def test_local_mode_works_without_platform(self) -> None:
+        cfg = make_cfg()
+        cfg.robot.id = ""
+        creds = Credentials()
+        driver = FakeArmDriver(max_joint_speed=0.5)
+        svc = StationService(
+            cfg, creds, dry_run=False, local=True, driver=driver,
+            policy_factory=lambda: (lambda obs: np.zeros(7)),
+        )
+        svc.start()
+        try:
+            self.assertTrue(svc.command("start")["ok"])
+            snap = svc.snapshot()
+            self.assertTrue(snap["platform"]["local"])
+            self.assertFalse(snap["platform"]["online"])
+            self.assertEqual(snap["platform"]["last_error"], "local mode")
+        finally:
+            svc.shutdown()
+
+    def test_non_fake_driver_requires_platform_unless_local(self) -> None:
+        cfg = make_cfg()
+        cfg.driver.mode = "real"
+        creds = Credentials()
+        svc = StationService(cfg, creds, driver=FakeArmDriver())
+        with self.assertRaises(RunnerError):
+            svc.start()
+
+    def test_disconnect_triggers_safe_stop(self) -> None:
+        client = FakePlatformClient()
+        original = client.heartbeat
+        calls = {"n": 0}
+
+        def heartbeat(device_id, **kwargs):
+            calls["n"] += 1
+            if calls["n"] > 1:
+                raise PlatformApiError(500, "server_error", "boom")
+            return original(device_id, **kwargs)
+
+        client.heartbeat = heartbeat  # type: ignore[method-assign]
+        svc = self._service(client=client)
+        svc.start(autostart=True)
+        try:
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline:
+                if svc.snapshot()["station"]["state"] == "safe_stop":
+                    break
+                time.sleep(0.05)
+            snap = svc.snapshot()
+            self.assertEqual(snap["station"]["state"], "safe_stop")
+            self.assertIn("disconnect", snap["station"]["reason"])
+            self.assertFalse(snap["platform"]["online"])
+        finally:
+            svc.shutdown()
+
+    def test_driver_fault_triggers_safe_stop(self) -> None:
+        driver = FakeArmDriver(max_joint_speed=0.5)
+        svc = self._service(driver=driver)
+        svc.start(autostart=True)
+        try:
+            time.sleep(0.05)
+            driver.set_fault("encoder lost")
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                if svc.snapshot()["station"]["state"] != "running":
+                    break
+                time.sleep(0.02)
+            snap = svc.snapshot()
+            self.assertEqual(snap["station"]["driver"]["fault"], "encoder lost")
+            self.assertIn("fault", snap["station"]["reason"])
+        finally:
+            svc.shutdown()
+
+    def test_watchdog_timeout_safe_stops(self) -> None:
+        driver = FakeArmDriver(max_joint_speed=0.5)
+        svc = self._service(driver=driver)
+        # Control period (1/50s) > watchdog timeout, so the next tick trips the watchdog.
+        svc.cfg.station.watchdog_timeout_s = 0.001
+        svc.start(autostart=True)
+        try:
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                if svc.snapshot()["station"]["state"] == "safe_stop":
+                    break
+                time.sleep(0.02)
+            snap = svc.snapshot()
+            self.assertEqual(snap["station"]["state"], "safe_stop")
+            self.assertIn("watchdog", snap["station"]["reason"])
+        finally:
+            svc.shutdown()
+
+    def test_config_update_validates_and_preserves_fields(self) -> None:
+        cfg_path = self.tmp / "station.yaml"
+        save_station_config(self.cfg, cfg_path)
+        svc = self._service()
+        svc.start()
+        try:
+            res = svc.config_update({"station": {"max_speed": 0.7}})
+            self.assertTrue(res["saved"])
+            self.assertEqual(svc.cfg.station.max_speed, 0.7)
+            self.assertEqual(svc.cfg.robot.serial, "LA4-A-001")
+            saved = load_station_config(cfg_path)
+            self.assertEqual(saved.station.max_speed, 0.7)
+            self.assertEqual(saved.arms["follower_l"].port, "/dev/ttyACM0")
+            with self.assertRaises(Exception):
+                svc.config_update({"station": {"max_speed": 5.0}})
+            self.assertEqual(svc.cfg.station.max_speed, 0.7)
+            got = svc.config_get()
+            self.assertNotIn("api_key_value", str(got))
+            self.assertEqual(got["credentials"]["api_key"], "***")
+        finally:
+            svc.shutdown()
+
+    def test_auth_status_and_login(self) -> None:
+        svc = self._service()
+        svc._platform_client = lambda: FakePlatformClient()  # type: ignore[method-assign]
+        status = svc.auth_status()
+        self.assertTrue(status["configured"])
+        self.assertEqual(status["api_key"], "***")
+        self.assertEqual(status["tenant"]["slug"], "demo")
+        from unittest.mock import patch
+
+        with patch("litearm_station.gui.service.PlatformClient", lambda *a, **k: FakePlatformClient()):
+            res = svc.auth_login(api_key="lta_new_key_value_1234567890", api_url="https://new.test")
+        self.assertEqual(res["tenant"]["slug"], "demo")
+        self.assertEqual(svc.creds.api_key, "lta_new_key_value_1234567890")
+        self.assertTrue((self.tmp / "credentials").exists())
+        # The new key must be redacted from logs.
+        svc.log.log("info", "test", "key is lta_new_key_value_1234567890")
+        entries = svc.log.query(limit=1)
+        self.assertNotIn("lta_new_key_value_1234567890", entries[-1]["message"])
+
+    def test_export_and_log_query(self) -> None:
+        svc = self._service()
+        svc.log.log("info", "station", "hello world")
+        svc.log.log("error", "station", "boom")
+        csv = svc.export({"format": "csv", "source": "logs", "name": "out.csv"})
+        self.assertTrue(Path(csv["path"]).exists())
+        self.assertIn("boom", Path(csv["path"]).read_text(encoding="utf-8"))
+        jsonl = svc.export({"format": "jsonl", "source": "logs"})
+        self.assertIn("hello world", Path(jsonl["path"]).read_text(encoding="utf-8"))
+        errors = svc.log.query(limit=10, level="error")
+        self.assertEqual([e["message"] for e in errors], ["boom"])
+
+    def test_register_setup_saves_and_registers(self) -> None:
+        cfg_path = self.tmp / "station.yaml"
+        from unittest.mock import patch
+
+        svc = self._service()
+        fake = FakePlatformClient()
+        svc.client = fake
+        with patch("litearm_station.setup.PlatformClient", lambda *a, **k: fake):
+            res = svc.register_setup({
+                "serial": "LA4-N-001", "name": "New Arm", "driver_mode": "fake", "port": "/dev/ttyACM0",
+            })
+        self.assertEqual(res["device"]["id"], "dev_1")
+        self.assertTrue(cfg_path.exists())
+        saved = load_station_config(cfg_path)
+        self.assertEqual(saved.robot.serial, "LA4-N-001")
+        self.assertEqual(saved.robot.id, "dev_1")
+        svc.shutdown()
+
+
+if __name__ == "__main__":
+    unittest.main()

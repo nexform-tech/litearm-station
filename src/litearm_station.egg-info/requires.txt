@@ -1,0 +1,19 @@
+numpy>=1.24
+PyYAML>=6
+
+[gui]
+fastapi>=0.110
+uvicorn[standard]>=0.29
+
+[test]
+httpx>=0.27
+
+[ui]
+pywebview>=5
+
+[ui-qt]
+
+[ui-qt:sys_platform == "linux"]
+QtPy
+PyQt6
+PyQt6-WebEngine

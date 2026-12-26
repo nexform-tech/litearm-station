@@ -1,0 +1,122 @@
+Metadata-Version: 2.4
+Name: litearm-station
+Version: 0.1.0
+Summary: LiteArm client upper-computer CLI: setup, device registration, heartbeat, robot run/up/down
+Requires-Python: >=3.10
+Description-Content-Type: text/markdown
+Requires-Dist: numpy>=1.24
+Requires-Dist: PyYAML>=6
+Provides-Extra: gui
+Requires-Dist: fastapi>=0.110; extra == "gui"
+Requires-Dist: uvicorn[standard]>=0.29; extra == "gui"
+Provides-Extra: ui
+Requires-Dist: pywebview>=5; extra == "ui"
+Provides-Extra: ui-qt
+Requires-Dist: QtPy; sys_platform == "linux" and extra == "ui-qt"
+Requires-Dist: PyQt6; sys_platform == "linux" and extra == "ui-qt"
+Requires-Dist: PyQt6-WebEngine; sys_platform == "linux" and extra == "ui-qt"
+Provides-Extra: test
+Requires-Dist: httpx>=0.27; extra == "test"
+
+# litearm-station（LiteArm 客户端上位机）
+
+`litearm` 命令行工具：配置向导、设备注册、在线心跳、单控制者租约、`robot run/up/down`，
+推理继续复用 `dreamlabs-client` → `inference/` 兼容链路。
+
+## 安装
+
+```bash
+cd litearm-station
+python3 -m pip install -e .
+```
+
+依赖：`numpy`、`PyYAML`（平台 HTTP 客户端只用标准库）。
+
+## 文件
+
+- `~/.litearm/credentials`（`chmod 600`）：
+  `LITEARM_API_URL`、`LITEARM_GATEWAY_URL`、`LITEARM_DATA_URL`、`LITEARM_API_KEY`
+- `~/.litearm/station.yaml`：设备 id / 序列号、驱动、机械臂 home、相机、策略、心跳/租约参数
+- 可用 `LITEARM_HOME`、`LITEARM_STATION_CONFIG`、`LITEARM_CREDENTIALS` 覆盖路径
+
+## 命令
+
+```bash
+# 1. 登录：验证 key（GET /api/v1/me）并写入 credentials
+litearm auth login --api-key lta_... --api-url http://localhost:3000
+litearm auth status
+
+# 2. 向导：发现串口/相机，dry-run，保存 station.yaml，POST /api/v1/devices/register
+litearm setup --serial LA4-A-001 --name "LiteArm 工作台 A" \
+  --driver-mode fake --dry-run --yes
+
+# 3. 设备列表 / 健康检查
+litearm devices
+litearm doctor
+
+# 4. 任务（dry-run 只读关节，不驱动电机）
+litearm robot run --task "bounce" --dry-run --duration-s 2
+litearm robot run --task "bounce" --max-s 10
+
+# 5. 在线待命（租约 + 心跳；stdin 可输入 start/stop/home/reset/quit）
+litearm robot up
+litearm robot up --autostart --duration-s 30
+
+# 6. 平滑停机（SIGTERM → Stop/Home → 释放租约 → OFFLINE）
+litearm robot down
+```
+
+`robot up` 行为：
+
+- 先拿平台租约 `POST /api/v1/devices/{id}/lease`，每 `station.heartbeat_interval_s` 续租并心跳；
+  第二个控制器会被平台 409 拒绝，本机也会被 `~/.litearm/run/<device>.lock` 拒绝；
+- 只有 `start`（stdin、`SIGUSR1` 或 `--autostart`）后策略才输出动作；
+- `stop` / 断连 / 看门狗超时 / 驱动故障进入安全态（`station.safe_stop`: `home|hold|off`）；
+- 断线后指数退避重连；API Key 被吊销（401/403）直接退出；
+- 周期性打印心跳 RTT、策略 RTT（p50/p95/max）、掉帧与失败统计。
+
+## 图形界面（本地 daemon + 浏览器/嵌入式窗口）
+
+```bash
+# 安装 GUI 依赖（CLI-only 安装仍可用）
+python3 -m pip install -e ".[gui]"          # FastAPI + uvicorn
+python3 -m pip install -e ".[ui]"           # 可选：pywebview 嵌入式窗口
+
+# 构建前端（输出 ui/dist/，daemon 自动托管）
+cd ui && pnpm install && pnpm build && cd ..
+
+# 启动：默认只监听 127.0.0.1:8765（被占用自动换端口），未安装 pywebview 时回退 --no-open
+litearm-station-daemon --fake-driver --no-open --http-port 8765
+litearm gui --fake-driver --no-open --http-port 8765   # 等价入口
+
+# 前端开发（Vite 代理 /api 与 /ws 到 daemon）
+cd ui && pnpm dev
+```
+
+- 页面：`/control`（关节/状态/Start/Stop/Home/Reset/E-STOP/指标/相机/日志）、`/devices`
+  （API Key 登录、设备列表、注册向导 + dry-run 测试）、`/settings`（`station.yaml` 受控编辑）、
+  `/logs`（实时日志、历史回读、CSV/JSONL 导出）。
+- 参数/环境变量：`--config`、`--credentials`、`--http-port`（`LITEARM_GUI_PORT`）、
+  `--no-open`、`--fake-driver`、`--dry-run`（只读，拒绝所有运动命令）、`--local`（显式本地模式，
+  不要求平台租约；fake 驱动在无平台凭据时自动本地）、`--ui-dir`（`LITEARM_UI_DIR`）、
+  `--state-hz`（`LITEARM_STATE_HZ`）、`--camera-fps`（`LITEARM_CAMERA_FPS`）。
+- 安全：只绑定 loopback；`/ws` 校验 loopback Host + 同源 Origin（无 Origin 的本地客户端放行）；
+  `estop` 走独立通道直接调用 `controller.emergency_stop`；所有运动命令经过
+  `StationController`（CLI 与 GUI 共用 `gui/service.py` 的 `StationService`）。
+- 日志：`~/.litearm/logs/station.jsonl`（可用 `LITEARM_LOG_DIR` 覆盖），JSONL 轮转写入并实时推送；
+  API Key 等敏感值自动脱敏；导出默认写到 `~/.litearm/exports/`（有窗口时弹原生保存对话框）。
+- 接口：`/api/health`、`/api/meta`、`/api/status`、`/api/control`、`/api/devices`、
+  `/api/auth/status`、`/api/auth/login`、`/api/discovery`、`/api/setup/dry-run`、
+  `/api/setup/register`、`/api/config`、`/api/logs`、`/api/export`、`/api/service/restart`、
+  `/api/camera/{name}/mjpeg`、`/ws`。
+
+## 测试
+
+```bash
+PYTHONPATH=src python3 -m unittest discover -s tests -v
+cd ui && pnpm test
+```
+
+`arm-upper-computer/settings.py` 与 `policy_client.py` 只是兼容 shim，实现已抽到
+`litearm_station.settings` / `litearm_station.policy_client`，原有
+`litearm_deploy_bounce.py --policy-backend platform` 行为不变。

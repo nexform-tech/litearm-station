@@ -1,0 +1,3 @@
+[console_scripts]
+litearm = litearm_station.cli:main
+litearm-station-daemon = litearm_station.gui.__main__:main

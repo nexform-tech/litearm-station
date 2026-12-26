@@ -1,0 +1,105 @@
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from pathlib import Path
+
+from ..discovery import discover_cameras
+
+
+class CameraError(Exception):
+    """Camera could not be opened or read."""
+
+
+class CameraSource(ABC):
+    name: str = "camera"
+
+    @abstractmethod
+    def open(self) -> None: ...
+
+    @abstractmethod
+    def read_jpeg(self) -> bytes | None: ...
+
+    @abstractmethod
+    def close(self) -> None: ...
+
+
+class FakeCamera(CameraSource):
+    """Returns a tiny placeholder JPEG-like payload; never touches hardware."""
+
+    # 1x1 JPEG (public domain minimal baseline image).
+    _TINY_JPEG = bytes.fromhex(
+        "ffd8ffe000104a46494600010100000100010000ffdb004300080606070605080707"
+        "070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c"
+        "1c2837292c30313434341f27393d38323c2e333432ffc0000b080001000101011100"
+        "ffc4001f0000010501010101010100000000000000000102030405060708090a0bff"
+        "c400b5100002010303020403050504040000017d0102030004110512213141061351"
+        "6107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728"
+        "292a3435363738393a434445464748494a535455565758595a636465666768696a73"
+        "7475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2"
+        "b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8"
+        "e9eaf1f2f3f4f5f6f7f8f9faffda0008010100003f00fbd3ffd9"
+    )
+
+    def __init__(self, name: str = "fake") -> None:
+        self.name = name
+        self.opened = False
+
+    def open(self) -> None:
+        self.opened = True
+
+    def read_jpeg(self) -> bytes | None:
+        return self._TINY_JPEG if self.opened else None
+
+    def close(self) -> None:
+        self.opened = False
+
+
+class V4l2Camera(CameraSource):
+    """V4L2 camera through OpenCV (optional dependency)."""
+
+    def __init__(self, device: str, name: str = "v4l2", width: int = 640, height: int = 480) -> None:
+        self.device = device
+        self.name = name
+        self.width = width
+        self.height = height
+        self._cap = None
+
+    def open(self) -> None:
+        if not Path(self.device).exists():
+            raise CameraError(f"camera device not found: {self.device}")
+        try:
+            import cv2  # type: ignore
+        except ImportError as exc:
+            raise CameraError("OpenCV (cv2) is required for V4L2 cameras") from exc
+        cap = cv2.VideoCapture(self.device, cv2.CAP_V4L2)
+        if not cap.isOpened():
+            raise CameraError(f"failed to open camera {self.device}")
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
+        self._cap = cap
+
+    def read_jpeg(self) -> bytes | None:
+        if self._cap is None:
+            return None
+        import cv2  # type: ignore
+
+        ok, frame = self._cap.read()
+        if not ok:
+            return None
+        encoded, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+        return buf.tobytes() if encoded else None
+
+    def close(self) -> None:
+        if self._cap is not None:
+            self._cap.release()
+            self._cap = None
+
+
+def create_camera(name: str, camera_cfg) -> CameraSource:
+    device = camera_cfg.device
+    if not device:
+        found = discover_cameras()
+        device = found[0] if found else ""
+    if not device:
+        return FakeCamera(name=name)
+    return V4l2Camera(device=device, name=name)

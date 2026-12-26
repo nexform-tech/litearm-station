@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "litearm-station"
+version = "0.1.0"
+description = "LiteArm client upper-computer CLI: setup, device registration, heartbeat, robot run/up/down"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24", "PyYAML>=6"]
+
+[project.optional-dependencies]
+gui = ["fastapi>=0.110", "uvicorn[standard]>=0.29"]
+ui = ["pywebview>=5"]
+# Linux 备选窗口后端：自带 Qt WebEngine，不需要 apt 安装 GTK/WebKitGTK
+ui-qt = [
+  "QtPy; sys_platform == 'linux'",
+  "PyQt6; sys_platform == 'linux'",
+  "PyQt6-WebEngine; sys_platform == 'linux'",
+]
+test = ["httpx>=0.27"]
+
+[project.scripts]
+litearm = "litearm_station.cli:main"
+litearm-station-daemon = "litearm_station.gui.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

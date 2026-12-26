@@ -1,0 +1,1064 @@
+"""StationService: shared control loop, state snapshot, and command entry point.
+
+Both the CLI (``litearm robot up``) and the GUI daemon own exactly one
+``StationService``.  It reuses the existing driver, ``StationController``,
+``PlatformLink`` and policy code unchanged so the GUI never bypasses the CLI's
+safety constraints.
+"""
+
+from __future__ import annotations
+
+import copy
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Mapping
+
+import numpy as np
+
+from ..config import (
+    ConfigError,
+    Credentials,
+    StationConfig,
+    apply_credentials_to_env,
+    capabilities,
+    config_from_dict,
+    config_to_dict,
+    save_credentials,
+    save_station_config,
+    validate_station_config,
+)
+from ..discovery import discover_cameras, discover_serial_ports
+from ..drivers import create_driver
+from ..platform_client import PlatformApiError, PlatformClient, PlatformUnavailable
+from ..policy_client import PolicyStats
+from ..station.controller import ControlConfig, StationController, StationState
+from ..station.errors import RunnerError
+from ..station.link import LinkConfig, PlatformLink
+from .logs import StationLog, default_log_dir, format_logs
+
+MOTION_ACTIONS = ("start", "stop", "home", "reset")
+CONTROL_ACTIONS = MOTION_ACTIONS + ("estop",)
+
+
+# -- shared helpers (also re-exported by station.runner) --------------------------
+
+
+def resolve_ready_center(cfg: StationConfig, arm_cfg: Any = None) -> np.ndarray:
+    if cfg.station.ready_center:
+        return np.asarray(cfg.station.ready_center, dtype=np.float64)
+    if arm_cfg is not None and hasattr(arm_cfg, "READY_CENTER"):
+        return np.asarray(arm_cfg.READY_CENTER, dtype=np.float64)
+    return np.zeros(3, dtype=np.float64)
+
+
+def resolve_span(cfg: StationConfig, arm_cfg: Any = None) -> np.ndarray:
+    if cfg.station.bounce_span:
+        return np.asarray(cfg.station.bounce_span, dtype=np.float64)
+    if arm_cfg is not None and hasattr(arm_cfg, "BOUNCE_SPAN"):
+        return np.broadcast_to(np.asarray(arm_cfg.BOUNCE_SPAN, dtype=np.float64), (7,)).copy()
+    return np.full(7, 0.15, dtype=np.float64)
+
+
+def control_config(cfg: StationConfig, arm_cfg: Any = None) -> ControlConfig:
+    return ControlConfig(
+        control_hz=cfg.station.control_hz,
+        max_speed=cfg.station.max_speed,
+        action_scale=cfg.station.action_scale,
+        ema_alpha=cfg.station.ema_alpha,
+        span=resolve_span(cfg, arm_cfg),
+        watchdog_timeout_s=cfg.station.watchdog_timeout_s,
+        safe_stop=cfg.station.safe_stop,
+    )
+
+
+def create_policy(cfg: StationConfig, creds: Credentials, ready: np.ndarray, ready_center: np.ndarray):
+    """Open the configured policy backend."""
+    backend = cfg.policy.backend
+    if backend == "platform":
+        from ..policy_client import RemoteBouncePolicy
+
+        settings = policy_settings(cfg, creds)
+        return RemoteBouncePolicy(settings, ready, ready_center).open()
+    if backend == "local":
+        if not cfg.policy.npz_path:
+            raise RunnerError("policy.npz_path is required when policy.backend is 'local'")
+        from ..drivers.litearm import _import_driver_modules, find_project_dir
+
+        project = find_project_dir(cfg.driver.project_dir or None)
+        _import_driver_modules(project)
+        from rebot_lab.policy_io import NumpyMLPPolicy  # type: ignore
+
+        return NumpyMLPPolicy(Path(cfg.policy.npz_path).expanduser())
+    raise RunnerError(f"unsupported policy backend: {backend!r}")
+
+
+def policy_settings(cfg: StationConfig, creds: Credentials):
+    from ..config import build_policy_settings
+
+    return build_policy_settings(cfg, creds)
+
+
+class ZeroPolicy:
+    """Deterministic no-op policy used by the fake driver when no backend is configured."""
+
+    def __init__(self, action_dim: int = 7) -> None:
+        self.action_dim = int(action_dim)
+        self.stats = PolicyStats()
+
+    def __call__(self, obs: np.ndarray) -> np.ndarray:
+        self.stats.requests += 1
+        return np.zeros(self.action_dim, dtype=np.float32)
+
+    def close(self) -> None:
+        return None
+
+
+def default_gui_policy_factory(cfg: StationConfig, creds: Credentials, ready: np.ndarray, ready_center: np.ndarray):
+    """Fake driver + no inference credentials -> zero policy so the UI is usable offline."""
+    if cfg.driver.mode == "fake" and cfg.policy.backend == "platform" and not creds.api_key:
+        return ZeroPolicy(action_dim=len(ready))
+    return create_policy(cfg, creds, ready, ready_center)
+
+
+def ball_in_range(
+    ball_pos: np.ndarray | None,
+    ball_vel: np.ndarray | None,
+    ready_center: np.ndarray,
+    ctrl_cfg: ControlConfig,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    if ball_pos is None or ball_vel is None:
+        return None, None
+    if ball_pos[2] < ready_center[2] - ctrl_cfg.below_paddle_m:
+        return None, None
+    if float(np.linalg.norm(ball_pos[:2] - ready_center[:2])) > ctrl_cfg.reach_radius_m:
+        return None, None
+    return ball_pos, ball_vel
+
+
+def policy_summary(policy: Any) -> dict[str, Any] | None:
+    stats = getattr(policy, "stats", None)
+    if stats is None or not hasattr(stats, "summary"):
+        return None
+    return stats.summary()
+
+
+def close_policy(policy: Any) -> None:
+    if policy is not None and hasattr(policy, "close"):
+        try:
+            policy.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def make_client(cfg: StationConfig, creds: Credentials, client: PlatformClient | None) -> PlatformClient:
+    if client is not None:
+        return client
+    if not creds.api_key:
+        raise RunnerError("API key is missing; run `litearm auth login` first")
+    return PlatformClient(creds.resolved_api_url(cfg), creds.api_key)
+
+
+def require_device_id(cfg: StationConfig) -> str:
+    if not cfg.robot.id:
+        raise RunnerError("robot.id is missing; run `litearm setup` to register the device first")
+    return cfg.robot.id
+
+
+def mask_secret(value: str) -> str:
+    if not value:
+        return ""
+    return value[:6] + "..." + value[-4:] if len(value) > 12 else "***"
+
+
+def _deep_merge(base: Any, patch: Any) -> Any:
+    if isinstance(base, Mapping) and isinstance(patch, Mapping):
+        out = {k: copy.deepcopy(v) for k, v in base.items()}
+        for key, value in patch.items():
+            out[key] = _deep_merge(out[key], value) if key in out else copy.deepcopy(value)
+        return out
+    return copy.deepcopy(patch)
+
+
+def _camera_specs(value: Any) -> list[str] | None:
+    if not value:
+        return None
+    if isinstance(value, str):
+        return [part.strip() for part in value.split(",") if part.strip()]
+    return [str(part) for part in value]
+
+
+def _utc_iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+class StationService:
+    """Thread-safe owner of driver/controller/link/policy and the control loop."""
+
+    def __init__(
+        self,
+        cfg: StationConfig,
+        creds: Credentials,
+        *,
+        cfg_path: Path | None = None,
+        creds_path: Path | None = None,
+        client: PlatformClient | None = None,
+        driver: Any = None,
+        policy_factory: Callable[[], Any] | None = None,
+        dry_run: bool = False,
+        local: bool = False,
+        log_category: str = "station",
+        on_log: Callable[[str, str, str], None] | None = None,
+        log: StationLog | None = None,
+        log_dir: Path | None = None,
+        log_interval_s: float = 5.0,
+        session_prefix: str = "up",
+    ) -> None:
+        self.cfg = cfg
+        self.creds = creds
+        self.cfg_path = Path(cfg_path) if cfg_path is not None else None
+        self.creds_path = Path(creds_path) if creds_path is not None else None
+        self.client = client
+        self._driver_override = driver
+        self._policy_factory_override = policy_factory
+        self.dry_run = bool(dry_run)
+        self.local = bool(local)
+        self.log_category = log_category
+        self._on_log = on_log
+        self.log_interval_s = float(log_interval_s)
+        self.session_prefix = session_prefix
+        self.log = log or StationLog(
+            log_dir if log_dir is not None else default_log_dir(),
+            secrets=[creds.api_key] if creds.api_key else (),
+        )
+        self.save_dialog: Callable[[str], str | None] | None = None
+
+        # lifecycle objects (guarded by _cmd_lock for mutation)
+        self._cmd_lock = threading.RLock()
+        self._camera_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._started = False
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._lock: Any = None
+        self._session_id = ""
+        self._drv: Any = None
+        self._controller: StationController | None = None
+        self._link: PlatformLink | None = None
+        self._policy: Any = None
+        self._ctrl_cfg: ControlConfig | None = None
+        self._open_driver = False
+        self._exit_code = 0
+        self._start_error = ""
+        self._platform_error = ""
+        self._q = np.zeros(7, dtype=np.float64)
+        self._dq = np.zeros(7, dtype=np.float64)
+        self._target = np.zeros(7, dtype=np.float64)
+        self._cameras: dict[str, Any] = {}
+        self._camera_refs: dict[str, int] = {}
+
+    # -- logging -------------------------------------------------------------------
+
+    def _log(self, level: str, message: str, category: str | None = None, **fields: Any) -> None:
+        cat = category or self.log_category
+        entry = self.log.log(level, cat, message, fields or None)
+        if self._on_log is not None:
+            try:
+                self._on_log(entry["level"], cat, entry["message"])
+            except Exception:  # noqa: BLE001
+                pass
+
+    def logs_since(self, seq: int, *, limit: int = 500) -> list[dict[str, Any]]:
+        return self.log.since(seq, limit=limit)
+
+    def log_seq(self) -> int:
+        return self.log.seq
+
+    # -- lifecycle -----------------------------------------------------------------
+
+    @property
+    def started(self) -> bool:
+        return self._started
+
+    @property
+    def controller(self) -> StationController | None:
+        return self._controller
+
+    @property
+    def link(self) -> PlatformLink | None:
+        return self._link
+
+    @property
+    def driver(self) -> Any:
+        return self._drv
+
+    @property
+    def policy(self) -> Any:
+        return self._policy
+
+    def note_error(self, message: str) -> None:
+        self._start_error = str(message)
+
+    def start(self, *, autostart: bool = False) -> "StationService":
+        from ..station.runner import LocalLock  # lazy: runner imports this module
+
+        if self._started:
+            return self
+        apply_credentials_to_env(self.creds, self.cfg)
+        device_id = self.cfg.robot.id
+        if not device_id:
+            if self.local or self.cfg.driver.mode == "fake":
+                device_id = "local"
+            else:
+                raise RunnerError("robot.id is missing; run `litearm setup` to register the device first")
+        if not self.local and not self.dry_run and self.cfg.driver.mode != "fake":
+            if not (self.creds.api_key and self.cfg.robot.id):
+                raise RunnerError(
+                    "platform credentials/device registration required for the "
+                    f"{self.cfg.driver.mode!r} driver (login + setup, or pass --local)"
+                )
+        session_id = f"{self.session_prefix}-{uuid.uuid4().hex}"
+        lock = LocalLock(device_id)
+        lock.acquire(session_id, device_id)
+        drv = self._driver_override or create_driver(self.cfg, read_only=self.dry_run)
+        open_driver = False
+        try:
+            drv.open()
+            open_driver = True
+            arm_cfg = getattr(drv, "_arm_cfg", None)
+            _, arm = self.cfg.primary_arm()
+            ready = np.asarray(arm.home, dtype=np.float64)
+            ready_center = resolve_ready_center(self.cfg, arm_cfg)
+            ctrl_cfg = control_config(self.cfg, arm_cfg)
+            controller = StationController(drv, ready, ready_center, ctrl_cfg, dry_run=self.dry_run)
+
+            link = None
+            platform_error = ""
+            if not self.local and not self.dry_run and self.creds.api_key and self.cfg.robot.id:
+                api = make_client(self.cfg, self.creds, self.client)
+                link = PlatformLink(
+                    api,
+                    self.cfg.robot.id,
+                    session_id,
+                    LinkConfig(
+                        heartbeat_interval_s=self.cfg.station.heartbeat_interval_s,
+                        lease_ttl_s=self.cfg.station.lease_ttl_s,
+                        heartbeat_timeout_s=self.cfg.station.heartbeat_timeout_s,
+                    ),
+                    status="ONLINE",
+                    firmware_version=self.cfg.robot.firmware_version,
+                    sdk_version=self.cfg.robot.sdk_version,
+                    capabilities=capabilities(self.cfg),
+                    on_disconnect=lambda reason: controller.emergency_stop(f"platform disconnect: {reason}"),
+                )
+                try:
+                    link.acquire()
+                except PlatformApiError as exc:
+                    raise RunnerError(
+                        f"cannot control device {self.cfg.robot.id}: "
+                        f"{exc.status_code} {exc.code}: {exc.message}"
+                    ) from exc
+                self._log("info", f"device={self.cfg.robot.id} session={session_id} status=ONLINE")
+            elif self.dry_run:
+                platform_error = "dry-run (read only)"
+            elif self.local:
+                platform_error = "local mode"
+            elif not self.creds.api_key:
+                platform_error = "API key is missing; log in on the devices page"
+            elif not self.cfg.robot.id:
+                platform_error = "device is not registered; finish setup on the devices page"
+
+            with self._cmd_lock:
+                self._lock = lock
+                self._session_id = session_id
+                self._drv = drv
+                self._open_driver = open_driver
+                self._controller = controller
+                self._ctrl_cfg = ctrl_cfg
+                self._link = link
+                self._policy = None
+                self._platform_error = platform_error
+                self._exit_code = 0
+                self._start_error = ""
+                self._stop_event = threading.Event()
+                self._q = np.zeros(7, dtype=np.float64)
+                self._dq = np.zeros(7, dtype=np.float64)
+                self._target = ready.copy()
+                self._started = True
+                if autostart:
+                    self.command("start")
+                thread = threading.Thread(target=self._loop, name="station-control", daemon=True)
+                self._thread = thread
+                thread.start()
+            return self
+        except BaseException:
+            if open_driver:
+                try:
+                    drv.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            lock.release()
+            raise
+
+    def shutdown(self) -> dict[str, Any]:
+        self._stop_event.set()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=5.0)
+        with self._cmd_lock:
+            if not self._started and self._controller is None and self._drv is None:
+                return self._result()
+            controller = self._controller
+            link = self._link
+            drv = self._drv
+            policy = self._policy
+            open_driver = self._open_driver
+            lock = self._lock
+            if controller is not None and controller.state == StationState.RUNNING:
+                try:
+                    controller.stop("shutdown")
+                except Exception as exc:  # noqa: BLE001
+                    self._log("warn", f"stop warning: {exc}")
+            elif controller is not None and controller.state == StationState.IDLE and open_driver:
+                try:
+                    controller.home()
+                except Exception as exc:  # noqa: BLE001
+                    self._log("warn", f"home warning: {exc}")
+            if link is not None:
+                try:
+                    link.close("OFFLINE")
+                except Exception as exc:  # noqa: BLE001
+                    self._log("warn", f"link close warning: {exc}")
+            if open_driver and drv is not None:
+                try:
+                    drv.close()
+                except Exception as exc:  # noqa: BLE001
+                    self._log("warn", f"driver close warning: {exc}")
+            close_policy(policy)
+            if lock is not None:
+                try:
+                    lock.release()
+                except Exception:  # noqa: BLE001
+                    pass
+            if controller is not None:
+                self._log("info", f"summary {controller.summary()}")
+            result = self._result()
+            self._started = False
+            self._thread = None
+            self._controller = None
+            self._link = None
+            self._drv = None
+            self._policy = None
+            self._lock = None
+            self._open_driver = False
+            return result
+
+    def restart(self, *, autostart: bool = False) -> "StationService":
+        self.shutdown()
+        return self.start(autostart=autostart)
+
+    def _result(self) -> dict[str, Any]:
+        controller = self._controller
+        link = self._link
+        policy = self._policy
+        return {
+            "exit_code": self._exit_code,
+            "session_id": self._session_id,
+            "controller": controller.summary() if controller is not None else None,
+            "link": {
+                "heartbeats": link.heartbeats if link else 0,
+                "reconnects": link.reconnects if link else 0,
+                "rtt": link.rtt_summary() if link else {},
+            },
+            "policy": policy_summary(policy),
+        }
+
+    # -- commands ------------------------------------------------------------------
+
+    def command(self, action: str) -> dict[str, Any]:
+        action = str(action or "").strip().lower()
+        if action not in CONTROL_ACTIONS:
+            raise ValueError(f"unknown control action: {action!r} (expected one of {CONTROL_ACTIONS})")
+        if action == "estop":
+            # Dedicated path: never waits on the control/command lock.
+            controller = self._controller
+            if controller is None:
+                return {"ok": False, "action": action, "state": self.state_value, "message": "controller not ready"}
+            controller.emergency_stop("estop")
+            self._log("warn", "estop requested")
+            return {"ok": True, "action": action, "state": self.state_value, "message": "emergency stop"}
+        if self.dry_run:
+            message = "dry-run: motion commands are disabled"
+            self._log("warn", f"{action} rejected: {message}")
+            return {"ok": False, "action": action, "state": self.state_value, "message": message}
+        with self._cmd_lock:
+            controller = self._controller
+            if controller is None:
+                return {
+                    "ok": False,
+                    "action": action,
+                    "state": self.state_value,
+                    "message": self._start_error or "controller not ready",
+                }
+            if action == "start":
+                return self._cmd_start(controller)
+            try:
+                if action == "stop":
+                    controller.stop("remote stop")
+                    self._log("info", "stopped (safe stop)")
+                elif action == "home":
+                    controller.home()
+                    self._log("info", "homed")
+                elif action == "reset":
+                    controller.reset()
+                    self._log("info", "reset")
+                return {"ok": True, "action": action, "state": self.state_value, "message": action}
+            except Exception as exc:  # noqa: BLE001
+                self._log("error", f"{action} failed: {exc}")
+                return {"ok": False, "action": action, "state": self.state_value, "message": str(exc)}
+
+    def _cmd_start(self, controller: StationController) -> dict[str, Any]:
+        if controller.state == StationState.RUNNING:
+            self._log("info", "already running")
+            return {"ok": True, "action": "start", "state": self.state_value, "message": "already running"}
+        link = self._link
+        if link is not None and not link.connected:
+            message = "platform link is not connected; start refused"
+            self._log("warn", message)
+            return {"ok": False, "action": "start", "state": self.state_value, "message": message}
+        if link is None and not self.local and self.cfg.driver.mode != "fake":
+            message = "platform lease required; start refused"
+            self._log("warn", message)
+            return {"ok": False, "action": "start", "state": self.state_value, "message": message}
+        if self._policy is None:
+            try:
+                factory = self._policy_factory_override or (
+                    lambda: create_policy(self.cfg, self.creds, controller.ready, controller.ready_center)
+                )
+                self._policy = factory()
+                controller.set_policy(self._policy)
+                self._log("info", "policy opened")
+            except Exception as exc:  # noqa: BLE001
+                self._log("error", f"policy open failed: {exc}")
+                return {"ok": False, "action": "start", "state": self.state_value, "message": f"policy open failed: {exc}"}
+        try:
+            controller.start()
+            self._log("info", "started")
+            return {"ok": True, "action": "start", "state": self.state_value, "message": "started"}
+        except Exception as exc:  # noqa: BLE001
+            self._log("error", f"start failed: {exc}")
+            return {"ok": False, "action": "start", "state": self.state_value, "message": f"start failed: {exc}"}
+
+    # -- control loop --------------------------------------------------------------
+
+    def _loop(self) -> None:
+        drv = self._drv
+        controller = self._controller
+        link = self._link
+        ctrl_cfg = self._ctrl_cfg
+        ready_center = controller.ready_center if controller is not None else np.zeros(3)
+        if drv is None or controller is None or ctrl_cfg is None:
+            return
+        period = 1.0 / self.cfg.station.control_hz
+        next_t = time.monotonic()
+        started_at = next_t
+        next_log = started_at + self.log_interval_s
+        while not self._stop_event.is_set():
+            now = time.monotonic()
+            try:
+                with self._cmd_lock:
+                    _, q, dq = drv.state()
+                    fault = drv.fault_reason
+                    if fault and controller.state == StationState.RUNNING:
+                        controller.emergency_stop(f"driver fault: {fault}")
+                        self._log("error", f"fault: {fault}")
+                    ball_pos, ball_vel = (None, None)
+                    if controller.state == StationState.RUNNING:
+                        raw_ball = drv.ball_state()
+                        if raw_ball is not None:
+                            ball_pos, ball_vel = ball_in_range(
+                                np.asarray(raw_ball[0], dtype=float),
+                                np.asarray(raw_ball[1], dtype=float),
+                                ready_center,
+                                ctrl_cfg,
+                            )
+                    res = controller.tick(q, dq, ball_pos=ball_pos, ball_vel=ball_vel, now=now)
+                    drv.tick()
+                    if link is not None:
+                        status = "BUSY" if controller.state == StationState.RUNNING else (
+                            "ERROR" if controller.state == StationState.ERROR else "ONLINE"
+                        )
+                        link.set_status(status)
+                        link.tick_once(now)
+                    with self._state_lock:
+                        self._q = np.asarray(q, dtype=np.float64).copy()
+                        self._dq = np.asarray(dq, dtype=np.float64).copy()
+                        self._target = np.asarray(controller.target, dtype=np.float64).copy()
+            except Exception as exc:  # noqa: BLE001
+                self._log("error", f"control loop error: {exc}")
+                self._exit_code = 1
+                self._stop_event.set()
+                break
+
+            if link is not None and link.fatal_reason:
+                self._log("error", f"fatal platform error: {link.fatal_reason}")
+                self._exit_code = 2
+                self._stop_event.set()
+                break
+
+            if now >= next_log:
+                next_log = now + self.log_interval_s
+                rtt = link.rtt_summary() if link is not None else {"p50_ms": 0.0, "p95_ms": 0.0}
+                pol = policy_summary(self._policy) if self._policy is not None else None
+                msg = (
+                    f"state={controller.state.value} connected={link.connected if link else False} "
+                    f"hb_rtt p50={rtt['p50_ms']:.2f}ms p95={rtt['p95_ms']:.2f}ms "
+                    f"dropped={controller.dropped_frames} heartbeats={link.heartbeats if link else 0}"
+                )
+                if link is not None and link.lost_reason and not link.connected:
+                    msg += f" lost={link.lost_reason}"
+                if pol is not None:
+                    msg += (
+                        f" policy_req={pol['requests']} policy_rtt_p95={pol['rtt_p95_ms']:.2f}ms "
+                        f"failures={pol['failures']}"
+                    )
+                if res.reason:
+                    msg += f" reason={res.reason}"
+                self._log("info", msg)
+
+            next_t += period
+            delay = next_t - time.monotonic()
+            if delay > 0:
+                self._stop_event.wait(delay)
+            elif delay < -period:
+                next_t = time.monotonic()
+
+    # -- snapshot ------------------------------------------------------------------
+
+    @property
+    def state_value(self) -> str:
+        controller = self._controller
+        if controller is not None:
+            return controller.state.value
+        return "error" if self._start_error else "idle"
+
+    def snapshot(self) -> dict[str, Any]:
+        controller = self._controller
+        link = self._link
+        drv = self._drv
+        with self._state_lock:
+            q = self._q.tolist()
+            dq = self._dq.tolist()
+            target = self._target.tolist()
+        ctrl_cfg = self._ctrl_cfg
+        if ctrl_cfg is not None:
+            span = np.asarray(ctrl_cfg.span, dtype=np.float64)
+        else:
+            span = resolve_span(self.cfg)
+        if controller is not None:
+            limits = controller.limits
+            low = limits[:, 0].tolist()
+            high = limits[:, 1].tolist()
+        else:
+            _, arm = self.cfg.primary_arm()
+            ready = np.asarray(arm.home, dtype=np.float64)
+            low = (ready - span).tolist()
+            high = (ready + span).tolist()
+
+        if controller is not None:
+            state = controller.state.value
+            reason = controller.reason
+            ticks = controller.total_ticks
+            dropped = controller.dropped_frames
+            policy_errors = controller.policy_errors
+        else:
+            state = self.state_value
+            reason = self._start_error
+            ticks = dropped = policy_errors = 0
+
+        if link is not None:
+            rtt = link.rtt_summary()
+            hb_rtt = {"p50": rtt.get("p50_ms", 0.0), "p95": rtt.get("p95_ms", 0.0), "max": rtt.get("max_ms", 0.0)}
+            remaining = 0.0
+            if link.connected and link.last_success_at is not None:
+                elapsed = link.clock() - link.last_success_at
+                remaining = max(0.0, float(self.cfg.station.lease_ttl_s) - elapsed)
+            lease_expires = _utc_iso(time.time() + remaining) if link.connected else ""
+            platform = {
+                "device_id": self.cfg.robot.id,
+                "serial": self.cfg.robot.serial,
+                "online": bool(link.connected),
+                "lease_session": link.session_id,
+                "lease_expires_at": lease_expires,
+                "lease_remaining_s": round(remaining, 2),
+                "heartbeat_rtt_ms": hb_rtt,
+                "last_error": link.fatal_reason or link.lost_reason or link.last_error or "",
+                "local": False,
+            }
+        else:
+            platform = {
+                "device_id": self.cfg.robot.id,
+                "serial": self.cfg.robot.serial,
+                "online": False,
+                "lease_session": "",
+                "lease_expires_at": "",
+                "lease_remaining_s": 0.0,
+                "heartbeat_rtt_ms": {"p50": 0.0, "p95": 0.0, "max": 0.0},
+                "last_error": self._platform_error,
+                "local": bool(self.local or (self.cfg.driver.mode == "fake" and not self.dry_run)),
+            }
+
+        pol_stats = policy_summary(self._policy) or {}
+        policy = {
+            "backend": self.cfg.policy.backend,
+            "checkpoint": self.cfg.policy.checkpoint,
+            "requests": int(pol_stats.get("requests", 0)),
+            "retries": int(pol_stats.get("retries", 0)),
+            "failures": int(pol_stats.get("failures", 0)),
+            "rtt_p50_ms": float(pol_stats.get("rtt_p50_ms", 0.0)),
+            "rtt_p95_ms": float(pol_stats.get("rtt_p95_ms", 0.0)),
+            "rtt_max_ms": float(pol_stats.get("rtt_max_ms", 0.0)),
+            "deadline_miss_pct": float(pol_stats.get("deadline_miss_pct", 0.0)),
+        }
+        return {
+            "t": "state",
+            "ts": time.time(),
+            "station": {
+                "state": state,
+                "reason": reason,
+                "dry_run": self.dry_run,
+                "driver": {
+                    "mode": self.cfg.driver.mode,
+                    "name": getattr(drv, "name", self.cfg.driver.mode) if drv is not None else self.cfg.driver.mode,
+                    "fault": getattr(drv, "fault_reason", None) if drv is not None else None,
+                    "read_only": bool(getattr(drv, "read_only", self.dry_run)) if drv is not None else self.dry_run,
+                },
+                "q": q,
+                "dq": dq,
+                "target": target,
+                "limits": {"span": span.tolist(), "low": low, "high": high},
+                "ticks": ticks,
+                "dropped_frames": dropped,
+                "policy_errors": policy_errors,
+            },
+            "platform": platform,
+            "policy": policy,
+            "cameras": list(self.cfg.cameras.keys()),
+        }
+
+    # -- cameras -------------------------------------------------------------------
+
+    def camera_names(self) -> list[str]:
+        return list(self.cfg.cameras.keys())
+
+    @contextmanager
+    def camera_stream(self, name: str):
+        """Open a camera on first subscriber and close it when the last one leaves."""
+        from ..cameras import create_camera
+
+        with self._camera_lock:
+            cam_cfg = self.cfg.cameras.get(name)
+            if cam_cfg is None:
+                raise KeyError(name)
+            cam = self._cameras.get(name)
+            if cam is None:
+                cam = create_camera(name, cam_cfg)
+                cam.open()
+                self._cameras[name] = cam
+            self._camera_refs[name] = self._camera_refs.get(name, 0) + 1
+        try:
+            yield cam
+        finally:
+            with self._camera_lock:
+                remaining = self._camera_refs.get(name, 1) - 1
+                if remaining <= 0:
+                    self._camera_refs.pop(name, None)
+                    closing = self._cameras.pop(name, None)
+                    if closing is not None:
+                        try:
+                            closing.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                else:
+                    self._camera_refs[name] = remaining
+
+    # -- platform / config operations for the GUI ----------------------------------
+
+    def _platform_client(self) -> PlatformClient:
+        if not self.creds.api_key:
+            raise ValueError("API key is missing; log in first")
+        return PlatformClient(self.creds.resolved_api_url(self.cfg), self.creds.api_key)
+
+    def auth_status(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "configured": bool(self.creds.api_key),
+            "api_url": self.creds.resolved_api_url(self.cfg),
+            "gateway_url": self.creds.resolved_gateway_url(self.cfg),
+            "data_url": self.creds.resolved_data_url(self.cfg),
+            "api_key": mask_secret(self.creds.api_key),
+            "credentials_path": str(self.creds_path) if self.creds_path else "",
+        }
+        if self.creds.api_key:
+            try:
+                me = self._platform_client().me()
+                out["tenant"] = me.get("tenant", {})
+                out["key"] = me.get("key", {})
+            except (PlatformApiError, PlatformUnavailable, ValueError) as exc:
+                out["error"] = str(exc)
+        return out
+
+    def auth_login(
+        self,
+        *,
+        api_key: str,
+        api_url: str = "",
+        gateway_url: str = "",
+        data_url: str = "",
+    ) -> dict[str, Any]:
+        key = (api_key or "").strip()
+        if not key:
+            raise ValueError("api_key is required")
+        new_creds = Credentials(
+            api_key=key,
+            api_url=(api_url or self.creds.api_url).strip(),
+            gateway_url=(gateway_url or self.creds.gateway_url).strip(),
+            data_url=(data_url or self.creds.data_url).strip(),
+        )
+        client = PlatformClient(new_creds.resolved_api_url(self.cfg), new_creds.api_key)
+        me = client.me()
+        if self.creds_path is not None:
+            save_credentials(new_creds, self.creds_path)
+        self.creds = new_creds
+        self.client = None
+        self.log.add_secret(key)
+        apply_credentials_to_env(new_creds, self.cfg)
+        self._log("info", "credentials updated", api_url=new_creds.resolved_api_url(self.cfg))
+        if self._started and not self.local:
+            self._attach_or_refresh_link(client)
+        return {
+            "tenant": me.get("tenant", {}),
+            "key": me.get("key", {}),
+            "api_url": new_creds.resolved_api_url(self.cfg),
+            "api_key": mask_secret(key),
+        }
+
+    def _attach_or_refresh_link(self, client: PlatformClient) -> None:
+        if not self.cfg.robot.id:
+            self._platform_error = "device is not registered; finish setup on the devices page"
+            return
+        if self._link is not None:
+            self._link.client = client
+            return
+        controller = self._controller
+        if controller is None:
+            return
+        link = PlatformLink(
+            client,
+            self.cfg.robot.id,
+            self._session_id,
+            LinkConfig(
+                heartbeat_interval_s=self.cfg.station.heartbeat_interval_s,
+                lease_ttl_s=self.cfg.station.lease_ttl_s,
+                heartbeat_timeout_s=self.cfg.station.heartbeat_timeout_s,
+            ),
+            status="ONLINE",
+            firmware_version=self.cfg.robot.firmware_version,
+            sdk_version=self.cfg.robot.sdk_version,
+            capabilities=capabilities(self.cfg),
+            on_disconnect=lambda reason: controller.emergency_stop(f"platform disconnect: {reason}"),
+        )
+        try:
+            link.acquire()
+        except (PlatformApiError, PlatformUnavailable) as exc:
+            self._platform_error = str(exc)
+            return
+        with self._cmd_lock:
+            self._link = link
+            self._platform_error = ""
+
+    def list_devices(self, *, limit: int = 100) -> list[dict[str, Any]]:
+        return self._platform_client().all_devices(limit=limit)
+
+    def discovery(self) -> dict[str, list[str]]:
+        return {"serial_ports": discover_serial_ports(), "cameras": discover_cameras()}
+
+    def dry_run_test(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        from ..station.runner import run_dry_run
+
+        cfg = self._build_setup_candidate(payload)
+        duration = float(payload.get("dry_run_s") or 0.5)
+        lines: list[str] = []
+        try:
+            result = run_dry_run(
+                cfg,
+                duration_s=duration,
+                driver=create_driver(cfg, read_only=True),
+                stdout=lines.append,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc), "output": lines}
+        return {"ok": True, "result": result, "output": lines}
+
+    def _build_setup_candidate(self, payload: Mapping[str, Any]) -> StationConfig:
+        from ..setup import build_setup_config
+
+        specs = _camera_specs(payload.get("cameras"))
+        camera_map = None
+        if specs:
+            from ..setup import parse_camera_specs
+
+            camera_map = parse_camera_specs(specs)
+        return build_setup_config(
+            self.cfg,
+            serial=payload.get("serial") or None,
+            name=payload.get("name") or None,
+            model=payload.get("model") or None,
+            port=payload.get("port") or None,
+            embodiment=payload.get("embodiment") or None,
+            checkpoint=payload.get("checkpoint") or None,
+            driver_mode=payload.get("driver_mode") or None,
+            project_dir=payload.get("project_dir") or None,
+            cameras=camera_map,
+        )
+
+    def register_setup(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        from ..setup import run_setup
+
+        lines: list[str] = []
+
+        def sink(line: str) -> None:
+            lines.append(line)
+            self._log("info", line, category="setup")
+
+        result = run_setup(
+            existing=self.cfg,
+            creds=self.creds,
+            creds_path=self.creds_path,
+            station_path=self.cfg_path,
+            serial=payload.get("serial") or None,
+            name=payload.get("name") or None,
+            model=payload.get("model") or None,
+            port=payload.get("port") or None,
+            embodiment=payload.get("embodiment") or None,
+            checkpoint=payload.get("checkpoint") or None,
+            driver_mode=payload.get("driver_mode") or None,
+            project_dir=payload.get("project_dir") or None,
+            camera_specs=_camera_specs(payload.get("cameras")),
+            dry_run=bool(payload.get("dry_run", False)),
+            dry_run_s=float(payload.get("dry_run_s") or 0.5),
+            save=bool(payload.get("save", True)),
+            register=bool(payload.get("register_device", payload.get("register", True))),
+            stdout=sink,
+        )
+        old_runtime = self._runtime_signature(self.cfg)
+        new_cfg = result["config"]
+        self.cfg = new_cfg
+        changed = self._runtime_signature(new_cfg) != old_runtime
+        if changed or not self._started:
+            try:
+                if self._started:
+                    self.restart()
+                else:
+                    self.start()
+            except Exception as exc:  # noqa: BLE001
+                self._start_error = str(exc)
+                self._log("warn", f"service start after setup failed: {exc}", category="setup")
+        return {
+            "device": result["device"],
+            "dry_run": result["dry_run"],
+            "config": config_to_dict(new_cfg),
+            "output": lines,
+            "restarted": changed or not self._started,
+        }
+
+    @staticmethod
+    def _runtime_signature(cfg: StationConfig) -> str:
+        import json
+
+        data = config_to_dict(cfg)
+        return json.dumps(
+            {
+                "driver": data["driver"],
+                "arms": data["arms"],
+                "station": data["station"],
+                "policy": data["policy"],
+                "robot": data["robot"],
+                "cameras": data["cameras"],
+            },
+            sort_keys=True,
+            default=str,
+        )
+
+    def config_get(self) -> dict[str, Any]:
+        return {
+            "config": config_to_dict(self.cfg),
+            "credentials": {
+                "configured": bool(self.creds.api_key),
+                "api_key": mask_secret(self.creds.api_key),
+                "api_url": self.creds.resolved_api_url(self.cfg),
+                "gateway_url": self.creds.resolved_gateway_url(self.cfg),
+                "data_url": self.creds.resolved_data_url(self.cfg),
+            },
+            "paths": {
+                "config": str(self.cfg_path) if self.cfg_path else "",
+                "credentials": str(self.creds_path) if self.creds_path else "",
+                "logs": str(self.log.path),
+            },
+        }
+
+    def config_update(self, data: Mapping[str, Any]) -> dict[str, Any]:
+        if not isinstance(data, Mapping):
+            raise ConfigError("config payload must be an object")
+        current = config_to_dict(self.cfg)
+        merged = _deep_merge(current, data)
+        new_cfg = config_from_dict(merged)
+        validate_station_config(new_cfg)
+        changed = self._runtime_signature(new_cfg) != self._runtime_signature(self.cfg)
+        if self.cfg_path is not None:
+            save_station_config(new_cfg, self.cfg_path)
+        self.cfg = new_cfg
+        self._log("info", "station config saved")
+        return {"saved": True, "restart_required": bool(changed and self._started), "config": config_to_dict(new_cfg)}
+
+    def export(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        fmt = str(payload.get("format") or "jsonl").lower()
+        if fmt not in ("jsonl", "csv"):
+            raise ValueError("format must be 'jsonl' or 'csv'")
+        source = str(payload.get("source") or ("logs" if payload.get("content") is None else "content"))
+        if source == "logs":
+            entries = self.log.query(
+                limit=int(payload.get("limit") or 10000),
+                level=payload.get("level") or None,
+                category=payload.get("category") or None,
+                q=payload.get("q") or None,
+            )
+            content = format_logs(entries, fmt)
+        elif source == "state":
+            import json
+
+            content = json.dumps(self.snapshot(), ensure_ascii=False, indent=2)
+        else:
+            content = str(payload.get("content") or "")
+        ext = "json" if source == "state" else fmt
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        suggested = str(payload.get("name") or f"litearm-{source}-{stamp}.{ext}")
+        if "." not in Path(suggested).name:
+            suggested = f"{suggested}.{ext}"
+        target: str | None = None
+        if self.save_dialog is not None:
+            try:
+                target = self.save_dialog(suggested)
+            except Exception:  # noqa: BLE001
+                target = None
+        if not target:
+            export_dir = self.log.log_dir.parent / "exports"
+            export_dir.mkdir(parents=True, exist_ok=True)
+            target = str(export_dir / Path(suggested).name)
+        path = Path(target)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        self._log("info", f"exported {source} to {path}")
+        return {"path": str(path), "bytes": len(content.encode("utf-8"))}

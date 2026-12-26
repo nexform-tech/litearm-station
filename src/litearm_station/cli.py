@@ -1,0 +1,416 @@
+"""`litearm` command line: auth, setup, devices, doctor, robot run|up|down."""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Sequence
+
+from .config import (
+    VALID_DRIVER_MODES,
+    ConfigError,
+    Credentials,
+    apply_credentials_to_env,
+    default_credentials_path,
+    default_station_path,
+    load_credentials,
+    load_station_config,
+    save_credentials,
+)
+from .platform_client import PlatformApiError, PlatformClient, PlatformUnavailable
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_FATAL_PLATFORM = 2
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _parser()
+    args = parser.parse_args(argv)
+    try:
+        return _dispatch(args)
+    except (ConfigError, PlatformApiError, PlatformUnavailable, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    except Exception as exc:  # noqa: BLE001
+        from .drivers.base import DriverError
+        from .station.runner import RunnerError
+
+        if isinstance(exc, (DriverError, RunnerError)):
+            print(f"error: {exc}", file=sys.stderr)
+            return EXIT_ERROR
+        raise
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="litearm",
+        description="LiteArm client upper-computer: setup, device registration, robot run/up/down.",
+    )
+    parser.add_argument("--config", type=Path, default=None, help="station.yaml path")
+    parser.add_argument("--credentials", type=Path, default=None, help="credentials file path")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    _auth(sub)
+    _setup(sub)
+    _devices(sub)
+    _doctor(sub)
+    _robot(sub)
+    _gui(sub)
+    return parser
+
+
+def _auth(sub) -> None:
+    auth = sub.add_parser("auth", help="Manage credentials")
+    commands = auth.add_subparsers(dest="auth_command", required=True)
+
+    login = commands.add_parser("login", help="Verify and save an API key")
+    login.add_argument("--api-key", help="API key (default: LITEARM_API_KEY or interactive prompt)")
+    login.add_argument("--api-url", help="Platform URL (e.g. https://platform.example.com)")
+    login.add_argument("--gateway-url", help="Inference gateway URL")
+    login.add_argument("--data-url", help="Data plane URL")
+    login.add_argument("--no-verify", action="store_true", help="Save without calling /me")
+    login.add_argument("--timeout", type=float, default=10.0)
+
+    commands.add_parser("status", help="Show saved credentials (key masked)")
+
+
+def _setup(sub) -> None:
+    p = sub.add_parser("setup", help="Configure station and register the device")
+    p.add_argument("--api-key")
+    p.add_argument("--api-url")
+    p.add_argument("--gateway-url")
+    p.add_argument("--data-url")
+    p.add_argument("--serial", help="Device serial (unique per tenant)")
+    p.add_argument("--name", help="Device display name")
+    p.add_argument("--model", help="Device model")
+    p.add_argument("--port", help="Arm serial port (e.g. /dev/ttyACM0)")
+    p.add_argument("--embodiment", help="Embodiment id")
+    p.add_argument("--checkpoint", help="Inference checkpoint id")
+    p.add_argument("--driver-mode", choices=list(VALID_DRIVER_MODES))
+    p.add_argument("--project-dir", help="Path to litearm-pingpong project")
+    p.add_argument("--camera", action="append", help="Camera as NAME=DEVICE; repeatable")
+    p.add_argument("--dry-run", action="store_true", help="Run the read-only joint dry-run step")
+    p.add_argument("--dry-run-s", type=float, default=0.5)
+    p.add_argument("--yes", action="store_true", help="Non-interactive")
+    p.add_argument("--no-register", action="store_true", help="Do not call devices/register")
+    p.add_argument("--no-save", action="store_true", help="Do not write station.yaml")
+    p.add_argument("--skip-auth", action="store_true", help="Do not prompt for/verify API key")
+    p.add_argument("--timeout", type=float, default=10.0)
+
+
+def _devices(sub) -> None:
+    p = sub.add_parser("devices", help="List devices in the key's tenant")
+    p.add_argument("--json", action="store_true", dest="as_json")
+    p.add_argument("--limit", type=int, default=100)
+
+
+def _doctor(sub) -> None:
+    p = sub.add_parser("doctor", help="Check key, platform, hardware, policy endpoint, RTT")
+    p.add_argument("--skip-policy", action="store_true")
+
+
+def _robot(sub) -> None:
+    robot = sub.add_parser("robot", help="Run the robot")
+    commands = robot.add_subparsers(dest="robot_command", required=True)
+
+    run = commands.add_parser("run", help="Run one task")
+    run.add_argument("--task", required=True)
+    run.add_argument("--dry-run", action="store_true", help="Read joints only, never drive motors")
+    run.add_argument("--duration-s", type=float, default=2.0, help="Dry-run duration (seconds)")
+    run.add_argument("--max-s", type=float, default=10.0, help="Max task duration (<=0 unlimited)")
+    run.add_argument("--policy-backend", choices=["platform", "local"])
+    run.add_argument("--log-interval-s", type=float, default=5.0)
+
+    up = commands.add_parser("up", help="Stay online: lease + heartbeat + accept commands")
+    up.add_argument("--autostart", action="store_true", help="Start the policy immediately")
+    up.add_argument("--duration-s", type=float, default=None)
+    up.add_argument("--no-stdin", action="store_true", help="Do not read start/stop commands from stdin")
+    up.add_argument("--log-interval-s", type=float, default=5.0)
+
+    down = commands.add_parser("down", help="Gracefully stop the local robot session")
+    down.add_argument("--timeout-s", type=float, default=15.0)
+
+
+def _gui(sub) -> None:
+    p = sub.add_parser("gui", help="Launch the local GUI daemon (127.0.0.1 only)")
+    p.add_argument("--http-port", type=int, default=None, help="preferred HTTP port on 127.0.0.1")
+    p.add_argument("--no-open", action="store_true", help="serve HTTP/WS only; do not open a window")
+    p.add_argument("--fake-driver", action="store_true", help="force driver.mode=fake")
+    p.add_argument("--dry-run", action="store_true", help="read-only mode: reject motion commands")
+    p.add_argument("--local", action="store_true", help="local mode: do not require a platform lease")
+    p.add_argument("--ui-dir", default=None, help="built frontend directory")
+    p.add_argument("--state-hz", type=float, default=None)
+    p.add_argument("--camera-fps", type=float, default=None)
+    p.add_argument("--log-interval-s", type=float, default=5.0)
+
+
+def _paths(args) -> tuple[Path, Path]:
+    creds_path = args.credentials or default_credentials_path()
+    cfg_path = args.config or default_station_path()
+    return creds_path, cfg_path
+
+
+def _load(args) -> tuple[Credentials, object, Path, Path]:
+    creds_path, cfg_path = _paths(args)
+    creds = load_credentials(creds_path)
+    cfg = load_station_config(cfg_path)
+    return creds, cfg, creds_path, cfg_path
+
+
+def _dispatch(args) -> int:
+    if args.command == "auth":
+        return _cmd_auth(args)
+    if args.command == "setup":
+        return _cmd_setup(args)
+    if args.command == "devices":
+        return _cmd_devices(args)
+    if args.command == "doctor":
+        return _cmd_doctor(args)
+    if args.command == "robot":
+        return _cmd_robot(args)
+    if args.command == "gui":
+        return _cmd_gui(args)
+    raise SystemExit(f"unknown command: {args.command}")
+
+
+# -- auth --------------------------------------------------------------------------
+
+
+def _cmd_auth(args) -> int:
+    creds_path, _ = _paths(args)
+    creds = load_credentials(creds_path)
+    if args.auth_command == "status":
+        if not creds.configured:
+            print("not logged in (no credentials file or API key)")
+            return EXIT_ERROR
+        masked = creds.api_key[:6] + "..." + creds.api_key[-4:] if len(creds.api_key) > 12 else "***"
+        print(f"api_url={creds.resolved_api_url()}")
+        print(f"gateway_url={creds.resolved_gateway_url()}")
+        print(f"data_url={creds.resolved_data_url()}")
+        print(f"api_key={masked}")
+        print(f"credentials={creds_path}")
+        return EXIT_OK
+
+    key = (args.api_key or os.environ.get("LITEARM_API_KEY", "")).strip()
+    if not key:
+        if not sys.stdin.isatty():
+            print("error: --api-key or LITEARM_API_KEY is required when not interactive", file=sys.stderr)
+            return EXIT_ERROR
+        key = getpass.getpass("API key (input hidden): ").strip()
+    if not key:
+        print("error: API key is empty", file=sys.stderr)
+        return EXIT_ERROR
+
+    api_url = (args.api_url or creds.api_url or os.environ.get("LITEARM_API_URL", "")).strip()
+    gateway_url = (args.gateway_url or creds.gateway_url or "").strip()
+    data_url = (args.data_url or creds.data_url or "").strip()
+    new_creds = Credentials(
+        api_key=key,
+        api_url=api_url,
+        gateway_url=gateway_url,
+        data_url=data_url,
+    )
+    resolved_api = new_creds.resolved_api_url()
+    if not args.no_verify:
+        client = PlatformClient(resolved_api, key, timeout=args.timeout)
+        me = client.me()
+        tenant = me.get("tenant", {})
+        key_info = me.get("key", {})
+        print(
+            f"logged in: tenant={tenant.get('slug', '?')} "
+            f"key={key_info.get('prefix', '?')} scopes={key_info.get('scopes', [])}"
+        )
+    path = save_credentials(new_creds, creds_path)
+    print(f"saved credentials to {path}")
+    return EXIT_OK
+
+
+# -- setup -------------------------------------------------------------------------
+
+
+def _prompt(label: str, default: str = "") -> str:
+    suffix = f" [{default}]" if default else ""
+    answer = input(f"{label}{suffix}: ").strip()
+    return answer or default
+
+
+def _cmd_setup(args) -> int:
+    from .discovery import discover_serial_ports
+    from .setup import default_serial, run_setup
+
+    creds, cfg, creds_path, cfg_path = _load(args)
+    interactive = not args.yes and sys.stdin.isatty()
+    if interactive:
+        if not args.skip_auth and not (args.api_key or creds.api_key):
+            key = getpass.getpass("API key (input hidden): ").strip()
+            if key:
+                args.api_key = key
+        if not args.serial:
+            args.serial = _prompt("Device serial", cfg.robot.serial or default_serial())
+        if not args.name:
+            args.name = _prompt("Device name", cfg.robot.name or f"LiteArm {args.serial}")
+        ports = discover_serial_ports()
+        if not args.port:
+            hint = ", ".join(ports) if ports else "none discovered"
+            args.port = _prompt(f"Arm serial port ({hint})", cfg.arms and next(iter(cfg.arms.values())).port or (ports[0] if ports else ""))
+        if not args.driver_mode:
+            args.driver_mode = _prompt("Driver mode (real/mujoco/fake)", cfg.driver.mode)
+        args.dry_run = True
+    if args.api_key or args.api_url or args.gateway_url or args.data_url:
+        creds = Credentials(
+            api_key=(args.api_key or creds.api_key).strip(),
+            api_url=(args.api_url or creds.api_url).strip(),
+            gateway_url=(args.gateway_url or creds.gateway_url).strip(),
+            data_url=(args.data_url or creds.data_url).strip(),
+        )
+    if not args.skip_auth and creds.api_key:
+        client = PlatformClient(creds.resolved_api_url(cfg), creds.api_key, timeout=args.timeout)
+        me = client.me()
+        print(
+            f"[setup] key ok: tenant={me.get('tenant', {}).get('slug', '?')} "
+            f"scopes={me.get('key', {}).get('scopes', [])}"
+        )
+    if creds.api_key and not args.no_save:
+        save_credentials(creds, creds_path)
+    result = run_setup(
+        existing=cfg,
+        creds=creds,
+        creds_path=creds_path,
+        station_path=cfg_path,
+        serial=args.serial,
+        name=args.name,
+        model=args.model,
+        port=args.port,
+        embodiment=args.embodiment,
+        checkpoint=args.checkpoint,
+        driver_mode=args.driver_mode,
+        project_dir=args.project_dir,
+        camera_specs=args.camera,
+        dry_run=args.dry_run,
+        dry_run_s=args.dry_run_s,
+        save=not args.no_save,
+        register=not args.no_register,
+    )
+    final = result["config"]
+    print("[setup] next steps:")
+    print(f"  litearm robot run --task 'bounce' --dry-run --config {cfg_path}")
+    print(f"  litearm robot up --config {cfg_path}")
+    print(f"  litearm devices --config {cfg_path}")
+    if final.robot.id:
+        print(f"[setup] device id: {final.robot.id}")
+    return EXIT_OK
+
+
+# -- devices -----------------------------------------------------------------------
+
+
+def _cmd_devices(args) -> int:
+    creds, cfg, _, _ = _load(args)
+    if not creds.configured:
+        print("error: API key missing; run `litearm auth login`", file=sys.stderr)
+        return EXIT_ERROR
+    client = PlatformClient(creds.resolved_api_url(cfg), creds.api_key)
+    devices = client.all_devices(limit=args.limit)
+    if args.as_json:
+        print(json.dumps(devices, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    if not devices:
+        print("no devices")
+        return EXIT_OK
+    print(f"{'ID':<20} {'STATUS':<8} {'SERIAL':<18} {'VIA':<8} {'LAST_SEEN':<26} NAME")
+    for d in devices:
+        print(
+            f"{str(d.get('id', '')):<20} {str(d.get('status', '')):<8} "
+            f"{str(d.get('serial', '')):<18} {str(d.get('registered_via', '')):<8} "
+            f"{str(d.get('last_seen_at') or '-'):<26} {d.get('name', '')}"
+        )
+    return EXIT_OK
+
+
+# -- doctor ------------------------------------------------------------------------
+
+
+def _cmd_doctor(args) -> int:
+    from .doctor import run_doctor
+
+    creds, cfg, _, _ = _load(args)
+    return run_doctor(cfg, creds, skip_policy=args.skip_policy)
+
+
+# -- robot -------------------------------------------------------------------------
+
+
+def _cmd_robot(args) -> int:
+    from .station.runner import run_robot_down, run_robot_run, run_robot_up
+
+    creds, cfg, _, _ = _load(args)
+    if args.robot_command == "down":
+        result = run_robot_down(cfg, creds, timeout_s=args.timeout_s)
+        return int(result.get("exit_code", EXIT_OK))
+
+    apply_credentials_to_env(creds, cfg)
+    if args.robot_command == "run":
+        if args.policy_backend:
+            cfg.policy.backend = args.policy_backend
+        result = run_robot_run(
+            cfg,
+            creds,
+            args.task,
+            dry_run=args.dry_run,
+            duration_s=args.duration_s,
+            max_s=args.max_s,
+            log_interval_s=args.log_interval_s,
+        )
+        return int(result.get("exit_code", EXIT_OK))
+    if args.robot_command == "up":
+        result = run_robot_up(
+            cfg,
+            creds,
+            duration_s=args.duration_s,
+            autostart=args.autostart,
+            stdin_commands=not args.no_stdin,
+            log_interval_s=args.log_interval_s,
+        )
+        return int(result.get("exit_code", EXIT_OK))
+    raise SystemExit(f"unknown robot command: {args.robot_command}")
+
+
+# -- gui ---------------------------------------------------------------------------
+
+
+def _cmd_gui(args) -> int:
+    from .gui.__main__ import main as gui_main
+
+    argv: list[str] = []
+    if args.config:
+        argv += ["--config", str(args.config)]
+    if args.credentials:
+        argv += ["--credentials", str(args.credentials)]
+    if args.http_port is not None:
+        argv += ["--http-port", str(args.http_port)]
+    if args.no_open:
+        argv.append("--no-open")
+    if args.fake_driver:
+        argv.append("--fake-driver")
+    if args.dry_run:
+        argv.append("--dry-run")
+    if args.local:
+        argv.append("--local")
+    if args.ui_dir:
+        argv += ["--ui-dir", str(args.ui_dir)]
+    if args.state_hz is not None:
+        argv += ["--state-hz", str(args.state_hz)]
+    if args.camera_fps is not None:
+        argv += ["--camera-fps", str(args.camera_fps)]
+    if args.log_interval_s is not None:
+        argv += ["--log-interval-s", str(args.log_interval_s)]
+    return gui_main(argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

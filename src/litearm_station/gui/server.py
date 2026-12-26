@@ -1,0 +1,473 @@
+"""FastAPI app: static UI hosting, REST API, MJPEG camera streams and ``/ws``.
+
+Transport only: every state transition and command goes through
+``StationService``.  The server always binds loopback; ``/ws`` additionally
+rejects non-loopback Host headers and cross-origin browser handshakes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import os
+import socket
+import sys
+import time
+from pathlib import Path
+from typing import Any, Iterable, Optional
+from urllib.parse import urlsplit
+
+from fastapi import Body, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from .. import __version__
+from ..config import VALID_DRIVER_MODES, VALID_POLICY_BACKENDS, VALID_SAFE_STOP, ConfigError
+from ..platform_client import PlatformApiError, PlatformUnavailable
+from ..station.errors import RunnerError
+from .service import CONTROL_ACTIONS, StationService
+
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+DEFAULT_HTTP_PORT = 8765
+HTTP_PORT_TRIES = 50
+DEFAULT_STATE_HZ = 20.0
+DEFAULT_CAMERA_FPS = 10.0
+
+
+def _env_dev_origins() -> frozenset[str]:
+    raw = os.environ.get("LITEARM_DEV_ORIGINS", "").strip()
+    origins = {"http://localhost:5173", "http://127.0.0.1:5173"}
+    if raw:
+        origins.update(item.strip().rstrip("/") for item in raw.split(",") if item.strip())
+    return frozenset(origins)
+
+
+DEV_ORIGINS = _env_dev_origins()
+
+
+def _hostname_of(netloc: str) -> str:
+    text = (netloc or "").strip().lower()
+    if text.startswith("["):
+        return text[1:].split("]", 1)[0]
+    return text.rsplit(":", 1)[0] if ":" in text else text
+
+
+def is_loopback_host(host: str) -> bool:
+    return _hostname_of(host) in LOOPBACK_HOSTS
+
+
+def origin_allowed(origin: str, host: str, extra: Iterable[str] = ()) -> bool:
+    """Same-origin browser WS handshake + loopback Host (blocks DNS rebinding).
+
+    No ``Origin`` header means a non-browser local client (allowed).
+    """
+    if not is_loopback_host(host):
+        return False
+    if not origin:
+        return True
+    if origin in DEV_ORIGINS or origin in extra:
+        return True
+    try:
+        parts = urlsplit(origin)
+    except ValueError:
+        return False
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return False
+    return parts.netloc.lower() == host.strip().lower()
+
+
+def pick_free_http_port(host: str = "127.0.0.1", start: int = DEFAULT_HTTP_PORT, tries: int = HTTP_PORT_TRIES) -> int:
+    for port in range(int(start), int(start) + int(tries)):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind((host, port))
+            except OSError:
+                continue
+            return port
+    raise OSError(f"{host}:{start}..{start + tries - 1} are all in use")
+
+
+def _bundled_ui_dir() -> Optional[Path]:
+    base = getattr(sys, "_MEIPASS", None)
+    if not base:
+        return None
+    for candidate in (Path(base) / "ui" / "dist", Path(base) / "dist"):
+        if (candidate / "index.html").is_file():
+            return candidate
+    return None
+
+
+def resolve_ui_dir(ui_dir: str | Path | None = None, *, repo_dist: Path | None = None) -> Optional[Path]:
+    """Resolve the built frontend directory; returns None if not built."""
+    explicit = ui_dir or os.environ.get("LITEARM_UI_DIR", "").strip()
+    if explicit:
+        path = Path(explicit).expanduser()
+        return path if (path / "index.html").is_file() else None
+    bundled = _bundled_ui_dir()
+    if bundled is not None:
+        return bundled
+    base = repo_dist if repo_dist is not None else Path(__file__).resolve().parents[3] / "ui" / "dist"
+    return base if (base / "index.html").is_file() else None
+
+
+def _jsonable(value: Any) -> Any:
+    if isinstance(value, float):
+        return value if math.isfinite(value) else 0.0
+    if isinstance(value, dict):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(v) for v in value]
+    return value
+
+
+def _dumps(payload: Any) -> str:
+    return json.dumps(_jsonable(payload), ensure_ascii=False, allow_nan=False, default=str)
+
+
+def _raise_http(exc: Exception) -> None:
+    if isinstance(exc, HTTPException):
+        raise exc
+    if isinstance(exc, PlatformApiError):
+        status = exc.status_code if 400 <= exc.status_code < 500 else 502
+        raise HTTPException(status_code=status, detail=f"{exc.code}: {exc.message}") from exc
+    if isinstance(exc, PlatformUnavailable):
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    if isinstance(exc, (ConfigError, ValueError)):
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if isinstance(exc, RunnerError):
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+class ControlBody(BaseModel):
+    action: str
+
+
+class LoginBody(BaseModel):
+    api_key: str
+    api_url: str = ""
+    gateway_url: str = ""
+    data_url: str = ""
+
+
+class RegisterBody(BaseModel):
+    serial: str = ""
+    name: str = ""
+    model: str = ""
+    driver_mode: str | None = None
+    port: str = ""
+    embodiment: str = ""
+    checkpoint: str = ""
+    project_dir: str = ""
+    cameras: Any = None
+    dry_run: bool = False
+    dry_run_s: float = 0.5
+    save: bool = True
+    register_device: bool = True
+
+
+class ExportBody(BaseModel):
+    format: str = "jsonl"
+    source: str | None = None
+    name: str | None = None
+    content: str | None = None
+    limit: int = 10000
+    level: str | None = None
+    category: str | None = None
+    q: str | None = None
+
+
+class _SpaStaticFiles(StaticFiles):
+    """Serve ``index.html`` for client-side routes, 404 for unknown assets/API."""
+
+    async def get_response(self, path: str, scope):  # type: ignore[override]
+        try:
+            return await super().get_response(path, scope)
+        except StarletteHTTPException as exc:
+            clean = path.strip("/")
+            if exc.status_code == 404 and not clean.startswith("api") and "." not in clean.rsplit("/", 1)[-1]:
+                return await super().get_response("index.html", scope)
+            raise
+
+
+def create_app(
+    service: StationService,
+    *,
+    ui_dir: str | Path | None = None,
+    version: str = __version__,
+    allow_origins: Iterable[str] = (),
+    state_hz: float = DEFAULT_STATE_HZ,
+    camera_fps: float = DEFAULT_CAMERA_FPS,
+) -> FastAPI:
+    resolved_ui = resolve_ui_dir(ui_dir)
+    extra_origins = tuple(allow_origins)
+    app = FastAPI(title="litearm-station-daemon", version=version, docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.service = service
+    app.state.ui_dir = resolved_ui
+
+    @app.middleware("http")
+    async def _loopback_only(request: Request, call_next):
+        if not is_loopback_host(request.headers.get("host", "")):
+            return JSONResponse({"detail": "loopback Host required"}, status_code=403)
+        return await call_next(request)
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        link = service.link
+        return {
+            "ok": True,
+            "ui": resolved_ui is not None,
+            "connected": bool(link.connected) if link is not None else False,
+            "state": service.state_value,
+            "version": version,
+        }
+
+    @app.get("/api/meta")
+    def meta() -> dict[str, Any]:
+        return {
+            "version": version,
+            "driver_modes": list(VALID_DRIVER_MODES),
+            "policy_backends": list(VALID_POLICY_BACKENDS),
+            "safe_stop_modes": list(VALID_SAFE_STOP),
+            "control_actions": list(CONTROL_ACTIONS),
+        }
+
+    @app.get("/api/status")
+    def status() -> JSONResponse:
+        return JSONResponse(_jsonable(service.snapshot()))
+
+    @app.get("/api/devices")
+    def devices(limit: int = 100) -> dict[str, Any]:
+        try:
+            return {"devices": service.list_devices(limit=limit)}
+        except Exception as exc:  # noqa: BLE001
+            _raise_http(exc)
+            raise
+
+    @app.get("/api/auth/status")
+    def auth_status() -> dict[str, Any]:
+        try:
+            return service.auth_status()
+        except Exception as exc:  # noqa: BLE001
+            _raise_http(exc)
+            raise
+
+    @app.post("/api/auth/login")
+    def auth_login(body: LoginBody) -> dict[str, Any]:
+        try:
+            return service.auth_login(
+                api_key=body.api_key,
+                api_url=body.api_url,
+                gateway_url=body.gateway_url,
+                data_url=body.data_url,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _raise_http(exc)
+            raise
+
+    @app.get("/api/discovery")
+    def discovery() -> dict[str, list[str]]:
+        return service.discovery()
+
+    @app.post("/api/setup/dry-run")
+    def setup_dry_run(body: RegisterBody) -> dict[str, Any]:
+        try:
+            return service.dry_run_test(body.model_dump())
+        except Exception as exc:  # noqa: BLE001
+            _raise_http(exc)
+            raise
+
+    @app.post("/api/setup/register")
+    def setup_register(body: RegisterBody) -> dict[str, Any]:
+        try:
+            return service.register_setup(body.model_dump())
+        except Exception as exc:  # noqa: BLE001
+            _raise_http(exc)
+            raise
+
+    @app.post("/api/control")
+    async def control(body: ControlBody) -> dict[str, Any]:
+        try:
+            return await run_in_threadpool(service.command, body.action)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail={"code": "invalid_command", "message": str(exc)}) from exc
+
+    @app.get("/api/config")
+    def config_get() -> JSONResponse:
+        return JSONResponse(_jsonable(service.config_get()))
+
+    @app.post("/api/config")
+    @app.put("/api/config")
+    def config_update(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        data = payload.get("config", payload) if isinstance(payload, dict) else payload
+        try:
+            result = service.config_update(data)
+            return _jsonable(result)
+        except Exception as exc:  # noqa: BLE001
+            _raise_http(exc)
+            raise
+
+    @app.get("/api/logs")
+    def logs(
+        limit: int = 200,
+        level: str | None = None,
+        category: str | None = None,
+        q: str | None = None,
+    ) -> dict[str, Any]:
+        entries = service.log.query(limit=limit, level=level, category=category, q=q)
+        return {"entries": entries, "seq": service.log_seq()}
+
+    @app.post("/api/export")
+    def export(body: ExportBody) -> dict[str, Any]:
+        try:
+            return service.export(body.model_dump())
+        except Exception as exc:  # noqa: BLE001
+            _raise_http(exc)
+            raise
+
+    @app.post("/api/service/restart")
+    def service_restart() -> dict[str, Any]:
+        try:
+            service.restart()
+            return {"ok": True, "state": service.state_value}
+        except Exception as exc:  # noqa: BLE001
+            service.note_error(str(exc))
+            return {"ok": False, "state": service.state_value, "message": str(exc)}
+
+    @app.get("/api/camera/{name}/mjpeg")
+    async def camera_mjpeg(name: str, request: Request):
+        if name not in service.camera_names():
+            raise HTTPException(status_code=404, detail=f"unknown camera: {name}")
+        interval = 1.0 / max(0.5, float(camera_fps))
+
+        async def frames():
+            try:
+                with service.camera_stream(name) as cam:
+                    while True:
+                        if await request.is_disconnected():
+                            break
+                        jpeg = await run_in_threadpool(cam.read_jpeg)
+                        if jpeg:
+                            yield (
+                                b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                                + str(len(jpeg)).encode("ascii")
+                                + b"\r\n\r\n"
+                                + jpeg
+                                + b"\r\n"
+                            )
+                        await asyncio.sleep(interval)
+            except Exception:  # noqa: BLE001 - stream ends quietly on disconnect/camera error
+                return
+
+        return StreamingResponse(
+            frames(),
+            media_type="multipart/x-mixed-replace; boundary=frame",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.websocket("/ws")
+    async def ws_endpoint(ws: WebSocket) -> None:
+        origin = ws.headers.get("origin", "")
+        host = ws.headers.get("host", "")
+        if not origin_allowed(origin, host, extra_origins):
+            await ws.close(code=1008)
+            return
+        await ws.accept()
+        topics: set[str] = {"state", "log"}
+        hello = {
+            "t": "hello",
+            "protocol": 1,
+            "version": version,
+            "capabilities": ["state", "log", "control", "camera"],
+            "topics": ["state", "log"],
+        }
+        await ws.send_text(_dumps(hello))
+        interval = 1.0 / max(1.0, float(state_hz))
+        next_state = time.monotonic()
+        last_seq = service.log_seq()
+
+        async def send_error(code: str, message: str, **extra: Any) -> None:
+            await ws.send_text(_dumps({"t": "error", "code": code, "message": message, **extra}))
+
+        async def handle(raw: str) -> None:
+            nonlocal topics
+            try:
+                msg = json.loads(raw)
+            except (ValueError, TypeError):
+                await send_error("invalid_command", "message must be JSON")
+                return
+            if not isinstance(msg, dict):
+                await send_error("invalid_command", "message must be a JSON object")
+                return
+            kind = msg.get("t")
+            if kind == "connect":
+                await ws.send_text(_dumps(hello))
+            elif kind == "subscribe":
+                requested = msg.get("topics")
+                if not isinstance(requested, list) or not all(isinstance(t, str) for t in requested):
+                    await send_error("invalid_command", "topics must be a list of strings")
+                    return
+                allowed = {"state", "log"}
+                unknown = [t for t in requested if t not in allowed]
+                if unknown:
+                    await send_error("invalid_command", f"unknown topic(s): {', '.join(unknown)}")
+                    return
+                topics = set(requested)
+                await ws.send_text(_dumps({"t": "subscribed", "topics": sorted(topics)}))
+            elif kind == "control":
+                action = msg.get("action")
+                if not isinstance(action, str) or action not in ("start", "stop", "home", "reset", "estop"):
+                    await send_error("invalid_command", f"unknown control action: {action!r}", action=action)
+                    return
+                result = await run_in_threadpool(service.command, action)
+                if result.get("ok"):
+                    await ws.send_text(_dumps({"t": "ack", **result}))
+                else:
+                    await send_error("command_rejected", str(result.get("message", "")), action=action, state=result.get("state"))
+            else:
+                await send_error("invalid_command", f"unknown message type: {kind!r}")
+
+        try:
+            while True:
+                timeout = max(0.0, next_state - time.monotonic())
+                raw: str | None = None
+                try:
+                    raw = await asyncio.wait_for(ws.receive_text(), timeout=timeout)
+                except asyncio.TimeoutError:
+                    raw = None
+                if raw is not None:
+                    await handle(raw)
+                now = time.monotonic()
+                if "log" in topics:
+                    entries = service.logs_since(last_seq)
+                    if entries:
+                        for entry in entries:
+                            await ws.send_text(_dumps(entry))
+                            last_seq = max(last_seq, int(entry.get("seq", last_seq)))
+                    else:
+                        last_seq = service.log_seq()
+                if now >= next_state:
+                    next_state = now + interval
+                    if "state" in topics:
+                        await ws.send_text(_dumps(service.snapshot()))
+        except WebSocketDisconnect:
+            return
+        except RuntimeError:
+            return
+
+    if resolved_ui is not None:
+        app.mount("/", _SpaStaticFiles(directory=str(resolved_ui), html=True), name="ui")
+    else:
+        @app.get("/")
+        def ui_missing() -> JSONResponse:
+            return JSONResponse(
+                {"detail": "UI not built; run `pnpm build` in litearm-station/ui or pass --ui-dir"},
+                status_code=404,
+            )
+
+    return app
