@@ -36,10 +36,22 @@ CREDENTIAL_KEYS = (
 VALID_SAFE_STOP = ("home", "hold", "off")
 VALID_POLICY_BACKENDS = ("platform", "local")
 VALID_DRIVER_MODES = ("real", "mujoco", "fake")
+VALID_CAMERA_TYPES = ("", "v4l2", "fake", "mujoco")
 
 
 class ConfigError(Exception):
     """Invalid or missing station configuration."""
+
+
+# Values this process exported itself; resolved_* must not treat them as user overrides.
+_EXPORTED_ENV: dict[str, str] = {}
+
+
+def _env_override(name: str) -> str:
+    value = os.environ.get(name, "").strip()
+    if not value or value == _EXPORTED_ENV.get(name):
+        return ""
+    return value
 
 
 def home_dir() -> Path:
@@ -79,24 +91,21 @@ class Credentials:
             return self.api_url
         if station is not None and station.platform.api_url:
             return station.platform.api_url
-        return os.environ.get("LITEARM_API_URL", "").strip() or DEFAULT_PLATFORM_URL
+        return _env_override("LITEARM_API_URL") or DEFAULT_PLATFORM_URL
 
     def resolved_gateway_url(self, station: "StationConfig | None" = None) -> str:
         if self.gateway_url:
             return self.gateway_url
         if station is not None and station.platform.gateway_url:
             return station.platform.gateway_url
-        return (
-            os.environ.get("LITEARM_GATEWAY_URL", "").strip()
-            or self.resolved_api_url(station)
-        )
+        return _env_override("LITEARM_GATEWAY_URL") or self.resolved_api_url(station)
 
     def resolved_data_url(self, station: "StationConfig | None" = None) -> str:
         if self.data_url:
             return self.data_url
         if station is not None and station.platform.data_url:
             return station.platform.data_url
-        return os.environ.get("LITEARM_DATA_URL", "").strip() or self.resolved_gateway_url(station)
+        return _env_override("LITEARM_DATA_URL") or self.resolved_gateway_url(station)
 
     def to_env(self) -> dict[str, str]:
         return {
@@ -198,6 +207,10 @@ class StationSettings:
     watchdog_timeout_s: float = 0.5
     safe_stop: str = "home"
     ready_center: list[float] | None = None
+    # Ball toss on Start/Reset (drivers that simulate the ball): height above the paddle
+    # center and optional initial velocity in m/s.
+    ball_drop_height_m: float = 0.25
+    ball_drop_velocity: list[float] | None = None
 
 
 @dataclass
@@ -214,6 +227,18 @@ class ArmConfig:
 class CameraConfig:
     device: str = ""
     role: str = "overhead"
+    # "" auto-detects from device (V4L2 when a device exists, else fake); explicit
+    # "v4l2", "fake" or "mujoco" selects a source.
+    type: str = ""
+    width: int = 640
+    height: int = 480
+    # MuJoCo source: render a named scene camera, or a free camera when lookat/distance/
+    # azimuth/elevation are all given.
+    scene_camera: str = ""
+    lookat: list[float] | None = None
+    distance: float | None = None
+    azimuth: float | None = None
+    elevation: float | None = None
 
 
 @dataclass
@@ -231,7 +256,21 @@ class PolicyConfig:
 @dataclass
 class LiveConfig:
     enabled: bool = False
+    # Platform device id to announce; empty uses robot.id.
+    robot_id: str = ""
+    # Relay base URL (inference service); empty uses the credentials gateway URL.
+    relay_url: str = ""
+    # Camera names (keys of ``cameras``) to publish; empty publishes all configured cameras.
+    cameras: list[str] = field(default_factory=list)
+    # Capture/publish rate in frames per second.
+    fps: int = 20
+    # Checkpoint shown on the page; empty uses policy.checkpoint.
+    model: str = ""
+    # Default task shown on the page (and sent with Start when the viewer names none).
+    prompt: str = ""
     face_blur: bool = False
+    # True: the page shows the model the station runs and offers no model choice.
+    model_fixed: bool = True
 
 
 @dataclass
@@ -239,6 +278,8 @@ class DriverConfig:
     backend: str = "litearm"
     mode: str = "real"  # real | mujoco | fake
     project_dir: str = ""
+    # MuJoCo: pace simulation to wall-clock time (needed for Live View).
+    realtime: bool = False
 
 
 @dataclass
@@ -354,9 +395,68 @@ def validate_station_config(cfg: StationConfig) -> None:
         )
     if not 0 < cfg.policy.action_hz <= 500:
         raise ConfigError("policy.action_hz must be in (0, 500]")
+    if not isinstance(cfg.station.ball_drop_height_m, (int, float)) or cfg.station.ball_drop_height_m < 0:
+        raise ConfigError("station.ball_drop_height_m must be a non-negative number")
+    if cfg.station.ball_drop_velocity is not None:
+        if len(cfg.station.ball_drop_velocity) != 3 or not all(
+            isinstance(v, (int, float)) for v in cfg.station.ball_drop_velocity
+        ):
+            raise ConfigError("station.ball_drop_velocity must be 3 numbers")
     for name, arm in cfg.arms.items():
         if len(arm.home) != 7 or not all(isinstance(v, (int, float)) for v in arm.home):
             raise ConfigError(f"arms.{name}.home must be 7 numbers")
+    if cfg.driver.mode not in VALID_DRIVER_MODES:
+        raise ConfigError(f"driver.mode must be one of {VALID_DRIVER_MODES}, got {cfg.driver.mode!r}")
+    for name, cam in cfg.cameras.items():
+        validate_camera_config(cam, f"cameras.{name}")
+    validate_live_config(cfg)
+
+
+def validate_camera_config(cam: CameraConfig, label: str) -> None:
+    if cam.type not in VALID_CAMERA_TYPES:
+        raise ConfigError(f"{label}.type must be one of {VALID_CAMERA_TYPES}, got {cam.type!r}")
+    if not isinstance(cam.width, int) or not 0 < cam.width <= 4096:
+        raise ConfigError(f"{label}.width must be an integer in (0, 4096]")
+    if not isinstance(cam.height, int) or not 0 < cam.height <= 4096:
+        raise ConfigError(f"{label}.height must be an integer in (0, 4096]")
+    if cam.type == "mujoco" and not cam.scene_camera:
+        missing = [
+            field_name
+            for field_name in ("lookat", "distance", "azimuth", "elevation")
+            if getattr(cam, field_name) is None
+        ]
+        if missing:
+            raise ConfigError(
+                f"{label} (type=mujoco) needs scene_camera or a free camera: set {', '.join(missing)}"
+            )
+        if not isinstance(cam.lookat, (list, tuple)) or len(cam.lookat) != 3:
+            raise ConfigError(f"{label}.lookat must be 3 numbers")
+    if cam.lookat is not None:
+        if not isinstance(cam.lookat, (list, tuple)) or len(cam.lookat) != 3 or not all(
+            isinstance(v, (int, float)) for v in cam.lookat
+        ):
+            raise ConfigError(f"{label}.lookat must be 3 numbers")
+
+
+def validate_live_config(cfg: StationConfig) -> None:
+    live = cfg.live
+    if not isinstance(live.fps, int) or not 1 <= live.fps <= 60:
+        raise ConfigError("live.fps must be an integer in [1, 60]")
+    if not live.model_fixed:
+        raise ConfigError(
+            "live.model_fixed=false is not supported yet: the station runs one fixed model"
+        )
+    seen: set[str] = set()
+    for name in live.cameras:
+        if not isinstance(name, str) or not name:
+            raise ConfigError("live.cameras must list camera names")
+        if name in seen:
+            raise ConfigError(f"live.cameras lists {name!r} twice")
+        seen.add(name)
+        if name not in cfg.cameras:
+            raise ConfigError(f"live.cameras names unknown camera {name!r}")
+        if name == "pose":
+            raise ConfigError("live.cameras may not be 'pose'")
 
 
 def _dump_dataclass(obj) -> dict[str, Any]:
@@ -417,6 +517,7 @@ def capabilities(cfg: StationConfig) -> dict[str, Any]:
     }
     if cfg.policy.checkpoint:
         caps["policy_checkpoint"] = cfg.policy.checkpoint
+    caps["live"] = bool(cfg.live.enabled)
     return caps
 
 
@@ -427,9 +528,11 @@ def build_policy_settings(cfg: StationConfig, creds: Credentials):
     api_url = creds.resolved_api_url(cfg)
     gateway = creds.resolved_gateway_url(cfg)
     data = creds.resolved_data_url(cfg)
+    # The DreamLabs client resolves /v1/models and the Live View link from DREAM_API_URL;
+    # in this deployment both live on the inference gateway (same host as /v1/get_action).
     return Settings(
         gateway_url=gateway,
-        platform_url=api_url,
+        platform_url=gateway,
         data_url=data,
         api_key=creds.api_key,
         checkpoint=cfg.policy.checkpoint,
@@ -449,6 +552,9 @@ def apply_credentials_to_env(creds: Credentials, cfg: StationConfig | None = Non
     os.environ["LITEARM_API_URL"] = api_url
     os.environ["LITEARM_GATEWAY_URL"] = gateway
     os.environ["LITEARM_DATA_URL"] = data
+    _EXPORTED_ENV.update(
+        {"LITEARM_API_URL": api_url, "LITEARM_GATEWAY_URL": gateway, "LITEARM_DATA_URL": data}
+    )
     if creds.api_key:
         os.environ["LITEARM_API_KEY"] = creds.api_key
         os.environ["DREAM_API_KEY"] = creds.api_key

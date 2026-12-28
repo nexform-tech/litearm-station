@@ -245,6 +245,7 @@ def run_robot_up(
     log_interval_s: float = 5.0,
     stop_event: threading.Event | None = None,
     stdout: Callable[[str], None] = print,
+    live: bool | None = None,
 ) -> dict[str, Any]:
     """Stay online: acquire lease, heartbeat, accept start/stop/home/reset.
 
@@ -276,6 +277,7 @@ def run_robot_up(
         on_log=lambda level, category, message: _log_line(category, message, stdout),
         log_interval_s=log_interval_s,
         session_prefix="up",
+        live_enabled=live,
     )
     started_at = time.monotonic()
     try:

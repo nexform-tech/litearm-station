@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -94,6 +95,7 @@ class LitearmArmDriver(ArmDriver):
         self._sdk_arm = None
         self._opened = False
         self._started_at = time.monotonic()
+        self._lock = threading.RLock()
 
     def _load(self):
         if self._mod is None:
@@ -103,6 +105,10 @@ class LitearmArmDriver(ArmDriver):
     def open(self) -> None:
         if self._opened:
             return
+        if self.mode == "mujoco":
+            # Headless servers need an offscreen GL backend before MuJoCo is imported.
+            if not os.environ.get("DISPLAY") and not os.environ.get("MUJOCO_GL"):
+                os.environ["MUJOCO_GL"] = "egl"
         mod, _ = self._load()
         if self.mode == "real" and self.read_only:
             self._open_read_only(mod)
@@ -126,10 +132,14 @@ class LitearmArmDriver(ArmDriver):
             )
             self._driver.start()
         else:
+            # Initialize the simulated arm at the configured home/ready pose so it does not
+            # spend the first seconds slewing from the URDF zero pose while the ball falls.
+            q_init = None if self.home is None else np.asarray(self.home, dtype=float)
             self._driver = mod.LiteArmMujocoDriver(
                 with_ball=True,
                 max_joint_speed=self.max_joint_speed,
                 realtime=self.realtime,
+                q_init=q_init,
             )
             self._driver.start()
         self._opened = True
@@ -171,29 +181,33 @@ class LitearmArmDriver(ArmDriver):
         if self._sdk_arm is not None:
             q, dq = self._read_sdk_state()
             return time.monotonic() - self._started_at, q, dq
-        if self._driver is None:
-            raise DriverError("driver is not open")
-        return self._driver.state()
+        with self._lock:
+            if self._driver is None:
+                raise DriverError("driver is not open")
+            return self._driver.state()
 
     def command(self, q_target: np.ndarray) -> None:
         if self.read_only:
             raise DriverError("driver is read-only (dry-run); refusing to command motors")
-        if self._driver is None:
-            raise DriverError("driver is not open")
-        self._driver.command(np.asarray(q_target, dtype=float))
+        with self._lock:
+            if self._driver is None:
+                raise DriverError("driver is not open")
+            self._driver.command(np.asarray(q_target, dtype=float))
 
     def tick(self) -> None:
-        if self._driver is not None:
-            self._driver.tick()
-        else:
-            time.sleep(0.0)
+        with self._lock:
+            if self._driver is not None:
+                self._driver.tick()
+            else:
+                time.sleep(0.0)
 
     def ramp_to(self, q_goal: np.ndarray, max_vel: float = 0.35, settle_s: float = 0.3) -> None:
         if self.read_only:
             raise DriverError("driver is read-only (dry-run); refusing to move")
-        if self._driver is None:
-            raise DriverError("driver is not open")
-        self._driver.ramp_to(np.asarray(q_goal, dtype=float), max_vel=max_vel, settle_s=settle_s)
+        with self._lock:
+            if self._driver is None:
+                raise DriverError("driver is not open")
+            self._driver.ramp_to(np.asarray(q_goal, dtype=float), max_vel=max_vel, settle_s=settle_s)
 
     def torque_off(self) -> None:
         if self._sdk_arm is not None:
@@ -202,8 +216,9 @@ class LitearmArmDriver(ArmDriver):
             except Exception:
                 pass
             return
-        if self._driver is not None and getattr(self._driver, "arm", None) is not None:
-            self._driver.arm.disable()
+        with self._lock:
+            if self._driver is not None and getattr(self._driver, "arm", None) is not None:
+                self._driver.arm.disable()
 
     @property
     def fault_reason(self) -> str | None:
@@ -212,6 +227,27 @@ class LitearmArmDriver(ArmDriver):
         return getattr(self._driver, "fault_reason", None)
 
     def ball_state(self):
-        if self._driver is not None and hasattr(self._driver, "ball_state"):
-            return self._driver.ball_state()
-        return None
+        with self._lock:
+            if self._driver is not None and hasattr(self._driver, "ball_state"):
+                return self._driver.ball_state()
+            return None
+
+    def reset_ball(self, pos: np.ndarray, vel: np.ndarray | None = None) -> bool:
+        if self.mode != "mujoco" or self.read_only:
+            return False
+        with self._lock:
+            reset = getattr(self._driver, "reset_ball", None)
+            if reset is None or not getattr(self._driver, "with_ball", False):
+                return False
+            reset(np.asarray(pos, dtype=float), None if vel is None else np.asarray(vel, dtype=float))
+            return True
+
+    def mujoco_scene_snapshot(self):
+        if self.mode != "mujoco" or self._driver is None:
+            return None
+        with self._lock:
+            data = getattr(self._driver, "d", None)
+            model = getattr(self._driver, "m", None)
+            if data is None or model is None:
+                return None
+            return model, data.qpos.copy(), data.qvel.copy(), float(data.time)

@@ -1,0 +1,76 @@
+# MuJoCo 仿真 + Live View 示例配置（复制到 ~/.litearm/station.yaml 后按需修改；
+# 不要提交含真实 API Key 的文件，API Key 只放 ~/.litearm/credentials）。
+version: 1
+platform:
+  api_url: http://localhost:3000
+  gateway_url: http://127.0.0.1:8080
+  data_url: http://127.0.0.1:8080
+robot:
+  id: dev_replace_with_registered_device_id
+  name: Sim LiteArm
+  serial: LA4-SIM-001
+  model: LiteArm V4
+  embodiment: litearm-pingpong
+  firmware_version: ''
+  sdk_version: ''
+station:
+  control_hz: 50.0
+  max_speed: 1.0
+  action_scale: 0.85
+  ema_alpha: 0.3
+  bounce_span: null          # null -> 模型默认 BOUNCE_SPAN
+  heartbeat_interval_s: 2.0
+  lease_ttl_s: 15.0
+  heartbeat_timeout_s: 10.0
+  watchdog_timeout_s: 0.5
+  safe_stop: home
+  ready_center: [0.44, 0.0, 0.36]
+  ball_drop_height_m: 0.25
+  ball_drop_velocity: [0.0, 0.0, -0.3]
+arms:
+  follower_l:
+    port: ''
+    # 与颠球模型一致的 ready 姿态（litearm-pingpong LiteArmPose.ready）
+    home: [-2.227655547191449, -0.7476399912111458, 0.1836973026267845,
+           -2.5088813626722244, -1.5625082901787053, 0.5347180586766125,
+           -0.22989458525010997]
+    kp_scale: 1.0
+    kd_scale: 1.0
+    require_grip: true
+    set_paddle_payload: true
+cameras:
+  top:
+    device: ''
+    role: top
+    type: mujoco
+    width: 640
+    height: 360
+    scene_camera: ''
+    lookat: [0.44, 0.0, 0.36]
+    distance: 1.0
+    azimuth: 180.0
+    elevation: -30.0
+policy:
+  checkpoint: local/litearm-pingpong-v3-7750
+  backend: platform
+  action_hz: 50.0
+  execution_horizon: 1
+  timeout_ms: 2000
+  deadline_ms: 20.0
+  retries: 2
+  npz_path: ''
+live:
+  enabled: true
+  robot_id: ''
+  relay_url: ''              # 空 -> credentials.gateway_url（inference 服务）
+  cameras: [top]
+  fps: 15
+  model: local/litearm-pingpong-v3-7750
+  prompt: bounce
+  face_blur: false
+  model_fixed: true
+driver:
+  backend: litearm
+  mode: mujoco
+  project_dir: ''            # 空 -> 自动查找 litearm-pingpong-sim2real
+  realtime: true

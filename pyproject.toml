@@ -20,6 +20,13 @@ ui-qt = [
   "PyQt6-WebEngine; sys_platform == 'linux'",
 ]
 test = ["httpx>=0.27"]
+# Live View：PyAV（含 libvpx 编码器）、websockets；OpenCV 用于相机与帧处理。
+live = [
+  "av>=15",
+  "websockets>=13",
+  "opencv-python-headless>=4.10",
+  "dreamlabs-client>=1.1.12,<2",
+]
 
 [project.scripts]
 litearm = "litearm_station.cli:main"

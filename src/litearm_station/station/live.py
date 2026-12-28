@@ -1,0 +1,387 @@
+"""Live View bridge: publishes the station to the platform relay via ``dream.LiveViewClient``.
+
+The bridge is optional and isolated from the control loop:
+
+* the control loop only calls :meth:`LiveViewBridge.update_robot` (a lock-protected
+  assignment) each tick;
+* a dedicated thread captures camera frames (only for cameras a viewer watches) and calls
+  ``LiveViewClient.stream(...)`` at ``live.fps``;
+* viewer presses (Start / Stop / Home / Reset / task) are delivered to the station's
+  existing ``command()`` entry point, so safety behaviour is identical to local input;
+* any error inside the bridge or client is logged and reported in ``stats()`` but never
+  propagates into the control loop.
+"""
+
+from __future__ import annotations
+
+import base64
+import collections
+import os
+import threading
+import time
+from typing import Any, Callable, Mapping
+
+from ..config import CameraConfig, Credentials, StationConfig
+from ..config import validate_station_config
+from ..settings import ensure_dream_importable
+
+# Camera used when live is enabled but no camera is configured (fake driver / demos).
+FALLBACK_CAMERA_NAME = "camera"
+
+
+class LiveBridgeError(Exception):
+    """The bridge could not be configured (missing robot id, etc.)."""
+
+
+def map_station_state(state_value: str | None) -> str:
+    """Maps StationController state names to the page's status vocabulary."""
+    if state_value == "running":
+        return "running"
+    if state_value == "error":
+        return "error"
+    return "idle"
+
+
+class LiveViewBridge:
+    """Thread-safe facade around ``dream.LiveViewClient`` for one station."""
+
+    def __init__(
+        self,
+        cfg: StationConfig,
+        creds: Credentials,
+        *,
+        driver: Any = None,
+        device_id: str = "",
+        command_handler: Callable[[str], Any] | None = None,
+        client_factory: Callable[..., Any] | None = None,
+        camera_factory: Callable[[str, CameraConfig], Any] | None = None,
+        cameras: Mapping[str, Any] | None = None,
+        log: Callable[[str, str], None] | None = None,
+    ) -> None:
+        validate_station_config(cfg)
+        self.cfg = cfg
+        self.creds = creds
+        self.driver = driver
+        self.command_handler = command_handler
+        self._client_factory = client_factory
+        self._camera_factory = camera_factory
+        self._log_cb = log
+        self.robot_id = (cfg.live.robot_id or device_id or cfg.robot.id).strip()
+        self.relay_url = (cfg.live.relay_url or creds.resolved_gateway_url(cfg)).rstrip("/")
+        self.model = (cfg.live.model or cfg.policy.checkpoint).strip()
+        self._cameras: dict[str, Any] = self._build_cameras(cameras)
+        self._camera_names = list(self._cameras.keys())
+        self._arm_name, _ = cfg.primary_arm()
+
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._client: Any = None
+        self._dream_client: Any = None
+        self._task = cfg.live.prompt.strip()
+        self._status = "idle"
+        self._error: str | None = None
+        self._joints: list[float] | None = None
+        self._last_frames: dict[str, Any] = {}
+        self._camera_errors: dict[str, str] = {}
+        self._last_error = ""
+        self._error_count = 0
+        self._frame_times: collections.deque[float] = collections.deque(maxlen=240)
+        self._frames_captured = 0
+        self._loops = 0
+
+    # -- construction helpers ------------------------------------------------------
+
+    def _build_cameras(self, override: Mapping[str, Any] | None) -> dict[str, Any]:
+        if override is not None:
+            return dict(override)
+        selected = list(self.cfg.live.cameras) or list(self.cfg.cameras.keys())
+        if not selected:
+            fallback_cfg = CameraConfig(device="", role=FALLBACK_CAMERA_NAME, type="fake")
+            selected = [FALLBACK_CAMERA_NAME]
+            sources_cfg = {FALLBACK_CAMERA_NAME: fallback_cfg}
+        else:
+            sources_cfg = dict(self.cfg.cameras)
+        cameras: dict[str, Any] = {}
+        for name in selected:
+            cam_cfg = sources_cfg[name]
+            if self._camera_factory is not None:
+                cameras[name] = self._camera_factory(name, cam_cfg)
+            else:
+                from ..cameras import create_camera
+
+                if (cam_cfg.type or "") == "mujoco":
+                    cameras[name] = create_camera(name, cam_cfg, driver=self.driver)
+                else:
+                    cameras[name] = create_camera(name, cam_cfg)
+        return cameras
+
+    def _log(self, level: str, message: str) -> None:
+        if self._log_cb is not None:
+            try:
+                self._log_cb(level, message)
+            except Exception:  # noqa: BLE001
+                pass
+
+    # -- lifecycle -----------------------------------------------------------------
+
+    @property
+    def started(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def start(self) -> "LiveViewBridge":
+        if not self.robot_id:
+            raise LiveBridgeError("live.robot_id is empty and robot.id is not registered")
+        if not self.creds.api_key:
+            raise LiveBridgeError("Live View needs a platform API key")
+        if self._thread is not None and self._thread.is_alive():
+            return self
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, name="station-live", daemon=True)
+        self._thread.start()
+        return self
+
+    def close(self, timeout_s: float = 4.0) -> None:
+        self._stop.set()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=timeout_s)
+        self._thread = None
+        self._client = None
+
+    # -- control loop side ---------------------------------------------------------
+
+    def update_robot(
+        self,
+        *,
+        status: str,
+        joints: list[float] | None = None,
+        error: str | None = None,
+    ) -> None:
+        """Updates what the bridge publishes; called from the control loop each tick."""
+        with self._lock:
+            self._status = map_station_state(status)
+            self._error = error
+            self._joints = None if joints is None else [float(v) for v in joints]
+
+    def set_task(self, task: str) -> None:
+        with self._lock:
+            self._task = str(task or "").strip()
+
+    def set_dream_client(self, dream_client: Any) -> None:
+        """Attaches the policy's DreamClient so the page also receives model round-trip timing."""
+        self._dream_client = dream_client
+        client = self._client
+        if client is not None:
+            try:
+                client.dream_client = dream_client
+            except Exception:  # noqa: BLE001
+                pass
+
+    # -- publish thread ------------------------------------------------------------
+
+    def _make_client(self) -> Any:
+        if self._client_factory is not None:
+            return self._client_factory(
+                self.robot_id,
+                api_key=self.creds.api_key,
+                face_blur=self.cfg.live.face_blur,
+                model_fixed=self.cfg.live.model_fixed,
+                cameras=self._camera_names,
+                dream_client=self._dream_client,
+            )
+        ensure_dream_importable()
+        import dream  # noqa: E402
+
+        # LiveViewClient reads the relay base from DREAM_API_URL at construction.
+        previous = os.environ.get("DREAM_API_URL")
+        os.environ["DREAM_API_URL"] = self.relay_url
+        try:
+            return dream.LiveViewClient(
+                self.robot_id,
+                api_key=self.creds.api_key,
+                dream_client=self._dream_client,
+                face_blur=self.cfg.live.face_blur,
+                model_fixed=self.cfg.live.model_fixed,
+                cameras=self._camera_names,
+            )
+        finally:
+            if previous is None:
+                os.environ.pop("DREAM_API_URL", None)
+            else:
+                os.environ["DREAM_API_URL"] = previous
+
+    def _run(self) -> None:
+        client = None
+        try:
+            client = self._make_client()
+            self._client = client
+            client.register_callback(self._on_event, home=True, reset=True, prompt=True)
+            for name, camera in self._cameras.items():
+                try:
+                    camera.open()
+                except Exception as exc:  # noqa: BLE001 - one bad camera must not stop the rest
+                    self._camera_errors[name] = str(exc)
+                    self._log("warn", f"live camera {name} failed to open: {exc}")
+            period = 1.0 / max(1, int(self.cfg.live.fps))
+            next_t = time.monotonic()
+            while not self._stop.is_set():
+                try:
+                    self._publish_once(client)
+                except Exception as exc:  # noqa: BLE001 - never let publishing crash the thread
+                    self._error_count += 1
+                    self._last_error = f"{type(exc).__name__}: {exc}"
+                    if self._error_count == 1 or self._error_count % 100 == 0:
+                        self._log("warn", f"live publish error: {self._last_error}")
+                self._loops += 1
+                next_t += period
+                delay = next_t - time.monotonic()
+                if delay > 0:
+                    self._stop.wait(delay)
+                else:
+                    next_t = time.monotonic()
+        except Exception as exc:  # noqa: BLE001 - startup failures stay local to Live View
+            self._last_error = f"{type(exc).__name__}: {exc}"
+            self._log("warn", f"live bridge stopped: {self._last_error}")
+        finally:
+            for camera in self._cameras.values():
+                try:
+                    camera.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._client = None
+
+    def _read_frame(self, camera: Any) -> Any:
+        reader = getattr(camera, "read_rgb", None)
+        if callable(reader):
+            frame = reader()
+            if frame is not None:
+                return frame
+        jpeg = camera.read_jpeg()
+        if jpeg is None:
+            return None
+        return base64.b64encode(jpeg).decode("ascii")
+
+    def _publish_once(self, client: Any) -> None:
+        stats = client.stats()
+        watched = set(stats.get("streams") or [])
+        obs: dict[str, Any] = {}
+        for name, camera in self._cameras.items():
+            if name not in watched:
+                continue
+            try:
+                frame = self._read_frame(camera)
+            except Exception as exc:  # noqa: BLE001
+                self._camera_errors[name] = str(exc)
+                frame = None
+            if frame is not None:
+                self._last_frames[name] = frame
+                self._frames_captured += 1
+                self._frame_times.append(time.monotonic())
+            previous = self._last_frames.get(name)
+            if previous is not None:
+                obs[f"video.{name}"] = previous
+        with self._lock:
+            status = self._status
+            error = self._error
+            joints = self._joints
+            task = self._task
+        arms = {self._arm_name: (joints, 0.0)} if joints is not None else None
+        client.stream(
+            obs,
+            status,
+            arms=arms,
+            error=error,
+            prompt=task or None,
+            model=(self.model or None, None),
+        )
+
+    # -- viewer events -------------------------------------------------------------
+
+    def _on_event(self, event: Any) -> dict[str, Any] | None:
+        value = getattr(event, "value", str(event))
+        client = self._client
+        if value == "start":
+            if client is not None:
+                prompt = client.get_prompt()
+                if prompt:
+                    self.set_task(prompt)
+            return self._dispatch_command("start")
+        if value == "end":
+            return self._dispatch_command("stop")
+        if value == "home":
+            return self._dispatch_command("home")
+        if value == "reset":
+            return self._dispatch_command("reset")
+        if value == "prompt":
+            if client is not None:
+                prompt = client.get_prompt()
+                if prompt:
+                    self.set_task(prompt)
+            if self._status == "running":
+                return self._dispatch_command("stop")
+            return {"state": self._status}
+        return None
+
+    def _display_state(self, state_value: str | None = None) -> str:
+        with self._lock:
+            current = self._status
+        mapped = map_station_state(state_value) if state_value is not None else current
+        return mapped if mapped in ("idle", "running", "error") else current
+
+    def _dispatch_command(self, command: str) -> dict[str, Any] | None:
+        if self.command_handler is None:
+            return {"state": self._display_state(), "error": "station command handler is not attached"}
+        try:
+            result = self.command_handler(command)
+        except Exception as exc:  # noqa: BLE001 - report to the page, keep running
+            return {"state": self._display_state(), "error": f"{type(exc).__name__}: {exc}"}
+        if isinstance(result, Mapping):
+            ok = bool(result.get("ok", True))
+            state = self._display_state(str(result.get("state")) if result.get("state") else None)
+            if ok:
+                return {"state": state}
+            return {"state": state, "error": str(result.get("message") or f"{command} refused")}
+        return {"state": self._display_state()}
+
+    # -- introspection -------------------------------------------------------------
+
+    def stats(self) -> dict[str, Any]:
+        client = self._client
+        client_stats: dict[str, Any] | None
+        try:
+            client_stats = client.stats() if client is not None else None
+        except Exception:  # noqa: BLE001
+            client_stats = None
+        now = time.monotonic()
+        while self._frame_times and now - self._frame_times[0] > 1.0:
+            self._frame_times.popleft()
+        with self._lock:
+            task = self._task
+            status = self._status
+        connected = bool(client_stats.get("linked")) if isinstance(client_stats, dict) else False
+        return {
+            "enabled": True,
+            "started": self.started,
+            "connected": connected,
+            "robot_id": self.robot_id,
+            "relay_url": self.relay_url,
+            "model": self.model,
+            "task": task,
+            "status": status,
+            "streams": list(client_stats.get("streams") or []) if client_stats else [],
+            "reconnects": int(client_stats.get("reconnects", 0)) if client_stats else 0,
+            "errors": int(client_stats.get("errors", 0)) if client_stats else 0,
+            "dropped_frames": client_stats.get("dropped_frames", {}) if client_stats else {},
+            "frames_captured": self._frames_captured,
+            "capture_fps": len(self._frame_times),
+            "loops": self._loops,
+            "last_error": self._last_error,
+            "camera_errors": dict(self._camera_errors),
+            "client": client_stats,
+        }

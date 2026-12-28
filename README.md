@@ -10,7 +10,9 @@ cd litearm-station
 python3 -m pip install -e .
 ```
 
-依赖：`numpy`、`PyYAML`（平台 HTTP 客户端只用标准库）。
+依赖：`numpy`、`PyYAML`（平台 HTTP 客户端只用标准库）。Live View 另需 `av`（PyAV，自带
+libvpx）、`websockets` 与 `opencv`（`pip install -e ".[live]"`）；`dream` 客户端未安装时可通过
+`LITEARM_DREAM_CLIENT_PATH` 指向包含 `dream` 的 site-packages（或 `pip install dreamlabs-client`）。
 
 ## 文件
 
@@ -41,6 +43,7 @@ litearm robot run --task "bounce" --max-s 10
 # 5. 在线待命（租约 + 心跳；stdin 可输入 start/stop/home/reset/quit）
 litearm robot up
 litearm robot up --autostart --duration-s 30
+litearm robot up --driver-mode mujoco --live   # 仿真 + Live View
 
 # 6. 平滑停机（SIGTERM → Stop/Home → 释放租约 → OFFLINE）
 litearm robot down
@@ -54,6 +57,34 @@ litearm robot down
 - `stop` / 断连 / 看门狗超时 / 驱动故障进入安全态（`station.safe_stop`: `home|hold|off`）；
 - 断线后指数退避重连；API Key 被吊销（401/403）直接退出；
 - 周期性打印心跳 RTT、策略 RTT（p50/p95/max）、掉帧与失败统计。
+
+## Live View（实时画面 + 网页操作）
+
+`robot up`（以及本地 GUI daemon）在 `live.enabled: true` 时通过 `dream.LiveViewClient` 连到
+推理中继 `/live/robot`，把相机画面（VP8）、状态、关节角和模型 RTT 推到平台 `/live`；网页上的
+Start / Stop / Home / Reset / 任务文本会经中继回到 `StationService.command()`，与本地命令同一入口。
+控制环（`StationController` + `RemoteBouncePolicy`）不感知 Live View，bridge 失败只记日志不阻塞控制环。
+
+```bash
+# 仿真：MuJoCo 实时节拍 + 离屏相机 + Live View
+litearm --config ~/.litearm/station.yaml robot up          # 示例见 examples/station.mujoco-live.yaml
+litearm robot up --driver-mode fake --live                 # 假驱动 + 假相机快速联调
+litearm robot up --no-live                                 # 强制关闭 Live View
+```
+
+`station.yaml` 相关字段：
+
+- `live`: `enabled`（默认 false）、`robot_id`（空用 `robot.id`，即平台设备 id）、`relay_url`
+  （空用 credentials 的 `gateway_url`）、`cameras`（空用全部 `cameras`）、`fps`、`model`
+  （空用 `policy.checkpoint`）、`prompt`（默认任务文本）、`face_blur`、`model_fixed`（第一版必须 true）。
+- `cameras.<name>`: `type`（`""`/`v4l2`/`fake`/`mujoco`）、`width`/`height`；`mujoco` 用
+  `scene_camera` 指定场景命名相机，或同时给 `lookat/distance/azimuth/elevation` 用自由相机。
+- `driver.realtime`（MuJoCo 按墙钟 50Hz 步进）、`station.ball_drop_height_m` 与
+  `station.ball_drop_velocity`（Start/Reset 时把球放到球拍上方并给初速度，仅仿真驱动生效）。
+- 未见相机配置时 `live` 会退回一个合成 `camera`（移动图案），便于 fake 驱动联调。
+
+环境检查（P0）：一次性回环验证与 MuJoCo 离屏渲染（无 `DISPLAY` 时默认 `MUJOCO_GL=egl`）
+记录见 `nexform-embodied-platform/docs/live-view.md`。
 
 ## 图形界面（本地 daemon + 浏览器/嵌入式窗口）
 

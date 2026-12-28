@@ -109,7 +109,9 @@ class ConfigTest(unittest.TestCase):
         )
         settings = build_policy_settings(cfg, creds)
         self.assertEqual(settings.api_key, "lta_key")
-        self.assertEqual(settings.platform_url, "https://platform.example.com")
+        # DreamClient resolves /v1/models and Live View from platform_url (DREAM_API_URL),
+        # which in this deployment is the same inference gateway as /v1/get_action.
+        self.assertEqual(settings.platform_url, "https://infer.example.com")
         self.assertEqual(settings.gateway_url, "https://infer.example.com")
         self.assertEqual(settings.checkpoint, cfg.policy.checkpoint)
 

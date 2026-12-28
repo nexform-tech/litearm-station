@@ -71,6 +71,13 @@ class FakeArmDriver(ArmDriver):
             self._ball_pos = self._ball_pos + self._ball_vel * self._dt
             self._ball_vel = self._ball_vel + np.array([0.0, 0.0, -9.81]) * self._dt
 
+    def reset_ball(self, pos: np.ndarray, vel: np.ndarray | None = None) -> bool:
+        if self.read_only:
+            return False
+        self._ball_pos = np.asarray(pos, dtype=float).copy()
+        self._ball_vel = np.zeros(3) if vel is None else np.asarray(vel, dtype=float).copy()
+        return True
+
     def ramp_to(self, q_goal: np.ndarray, max_vel: float = 0.35, settle_s: float = 0.3) -> None:
         if self.read_only:
             raise DriverError("driver is read-only (dry-run); refusing to move")

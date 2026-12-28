@@ -216,6 +216,8 @@ class StationService:
         log_dir: Path | None = None,
         log_interval_s: float = 5.0,
         session_prefix: str = "up",
+        live_enabled: bool | None = None,
+        live_bridge_factory: Callable[..., Any] | None = None,
     ) -> None:
         self.cfg = cfg
         self.creds = creds
@@ -230,6 +232,10 @@ class StationService:
         self._on_log = on_log
         self.log_interval_s = float(log_interval_s)
         self.session_prefix = session_prefix
+        self.live_enabled = live_enabled
+        self._live_bridge_factory = live_bridge_factory
+        self.live: Any = None
+        self._live_error = ""
         self.log = log or StationLog(
             log_dir if log_dir is not None else default_log_dir(),
             secrets=[creds.api_key] if creds.api_key else (),
@@ -393,6 +399,7 @@ class StationService:
                 thread = threading.Thread(target=self._loop, name="station-control", daemon=True)
                 self._thread = thread
                 thread.start()
+            self._start_live()
             return self
         except BaseException:
             if open_driver:
@@ -403,8 +410,81 @@ class StationService:
             lock.release()
             raise
 
+    def _live_enabled_effective(self) -> bool:
+        if self.live_enabled is not None:
+            return bool(self.live_enabled)
+        return bool(self.cfg.live.enabled)
+
+    def _start_live(self) -> None:
+        from ..station.live import LiveViewBridge
+
+        self.live = None
+        self._live_error = ""
+        if not self._live_enabled_effective() or self.dry_run:
+            return
+        if not self.creds.api_key:
+            self._live_error = "API key is missing; Live View not started"
+            self._log("warn", self._live_error)
+            return
+        try:
+            if self._live_bridge_factory is not None:
+                bridge = self._live_bridge_factory(self)
+            else:
+                bridge = LiveViewBridge(
+                    self.cfg,
+                    self.creds,
+                    driver=self._drv,
+                    device_id=self.cfg.robot.id,
+                    command_handler=self.command,
+                    log=lambda level, msg: self._log(level, msg, category=self.log_category),
+                )
+            bridge.start()
+            self.live = bridge
+            self._log("info", f"live view started robot_id={getattr(bridge, 'robot_id', '')}")
+        except Exception as exc:  # noqa: BLE001 - Live View must never block the station
+            self._live_error = str(exc)
+            self._log("warn", f"live view not started: {exc}")
+
+    def live_stats(self) -> dict[str, Any]:
+        bridge = self.live
+        if bridge is not None:
+            try:
+                return bridge.stats()
+            except Exception as exc:  # noqa: BLE001
+                return {"enabled": True, "last_error": str(exc)}
+        if self._live_error:
+            return {"enabled": True, "connected": False, "error": self._live_error}
+        return {"enabled": self._live_enabled_effective(), "connected": False}
+
+    def _toss_ball(self, controller: StationController) -> bool:
+        """Places the ball above the paddle for a new episode (simulation drivers only)."""
+        if self.dry_run:
+            return False
+        driver = self._drv
+        reset = getattr(driver, "reset_ball", None)
+        if not callable(reset):
+            return False
+        height = float(self.cfg.station.ball_drop_height_m)
+        pos = np.asarray(controller.ready_center, dtype=float) + np.array([0.0, 0.0, height])
+        vel = self.cfg.station.ball_drop_velocity
+        try:
+            tossed = reset(pos, None if vel is None else np.asarray(vel, dtype=float))
+        except Exception as exc:  # noqa: BLE001
+            self._log("warn", f"ball reset failed: {exc}")
+            return False
+        if tossed:
+            self._log("info", f"ball placed at height {height:.2f} m above paddle")
+        return bool(tossed)
+
     def shutdown(self) -> dict[str, Any]:
         self._stop_event.set()
+        bridge = self.live
+        self.live = None
+        if bridge is not None:
+            try:
+                bridge.close()
+            except Exception as exc:  # noqa: BLE001
+                self._log("warn", f"live close warning: {exc}")
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=5.0)
@@ -514,6 +594,7 @@ class StationService:
                     self._log("info", "homed")
                 elif action == "reset":
                     controller.reset()
+                    self._toss_ball(controller)
                     self._log("info", "reset")
                 return {"ok": True, "action": action, "state": self.state_value, "message": action}
             except Exception as exc:  # noqa: BLE001
@@ -540,11 +621,19 @@ class StationService:
                 )
                 self._policy = factory()
                 controller.set_policy(self._policy)
+                live = self.live
+                if live is not None and hasattr(live, "set_dream_client"):
+                    if hasattr(self._policy, "dream_client") and self._policy.dream_client is not None:
+                        try:
+                            live.set_dream_client(self._policy.dream_client)
+                        except Exception:  # noqa: BLE001
+                            pass
                 self._log("info", "policy opened")
             except Exception as exc:  # noqa: BLE001
                 self._log("error", f"policy open failed: {exc}")
                 return {"ok": False, "action": "start", "state": self.state_value, "message": f"policy open failed: {exc}"}
         try:
+            self._toss_ball(controller)
             controller.start()
             self._log("info", "started")
             return {"ok": True, "action": "start", "state": self.state_value, "message": "started"}
@@ -597,6 +686,17 @@ class StationService:
                         self._q = np.asarray(q, dtype=np.float64).copy()
                         self._dq = np.asarray(dq, dtype=np.float64).copy()
                         self._target = np.asarray(controller.target, dtype=np.float64).copy()
+                    live = self.live
+                    if live is not None:
+                        live_error = controller.reason if controller.state == StationState.ERROR else None
+                        try:
+                            live.update_robot(
+                                status=controller.state.value,
+                                joints=self._q.tolist(),
+                                error=live_error,
+                            )
+                        except Exception:  # noqa: BLE001 - Live View never affects control
+                            pass
             except Exception as exc:  # noqa: BLE001
                 self._log("error", f"control loop error: {exc}")
                 self._exit_code = 1
@@ -751,6 +851,7 @@ class StationService:
             "platform": platform,
             "policy": policy,
             "cameras": list(self.cfg.cameras.keys()),
+            "live": self.live_stats(),
         }
 
     # -- cameras -------------------------------------------------------------------
@@ -769,7 +870,10 @@ class StationService:
                 raise KeyError(name)
             cam = self._cameras.get(name)
             if cam is None:
-                cam = create_camera(name, cam_cfg)
+                if (getattr(cam_cfg, "type", "") or "") == "mujoco":
+                    cam = create_camera(name, cam_cfg, driver=self._drv)
+                else:
+                    cam = create_camera(name, cam_cfg)
                 cam.open()
                 self._cameras[name] = cam
             self._camera_refs[name] = self._camera_refs.get(name, 0) + 1
@@ -1095,6 +1199,7 @@ class StationService:
                 "policy": data["policy"],
                 "robot": data["robot"],
                 "cameras": data["cameras"],
+                "live": data["live"],
             },
             sort_keys=True,
             default=str,

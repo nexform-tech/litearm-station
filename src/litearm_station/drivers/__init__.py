@@ -25,4 +25,5 @@ def create_driver(cfg, *, read_only: bool = False):
         set_paddle_payload=arm.set_paddle_payload,
         project_dir=cfg.driver.project_dir or None,
         read_only=read_only,
+        realtime=cfg.driver.realtime,
     )

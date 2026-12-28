@@ -131,6 +131,12 @@ def _robot(sub) -> None:
     up.add_argument("--duration-s", type=float, default=None)
     up.add_argument("--no-stdin", action="store_true", help="Do not read start/stop commands from stdin")
     up.add_argument("--log-interval-s", type=float, default=5.0)
+    up.add_argument("--driver-mode", choices=list(VALID_DRIVER_MODES), help="Override driver.mode")
+    live_group = up.add_mutually_exclusive_group()
+    live_group.add_argument("--live", dest="live", action="store_true", default=None,
+                            help="Force Live View on (default: live.enabled in station.yaml)")
+    live_group.add_argument("--no-live", dest="live", action="store_false",
+                            help="Force Live View off")
 
     down = commands.add_parser("down", help="Gracefully stop the local robot session")
     down.add_argument("--timeout-s", type=float, default=15.0)
@@ -354,6 +360,8 @@ def _cmd_robot(args) -> int:
         return int(result.get("exit_code", EXIT_OK))
 
     apply_credentials_to_env(creds, cfg)
+    if getattr(args, "driver_mode", None):
+        cfg.driver.mode = args.driver_mode
     if args.robot_command == "run":
         if args.policy_backend:
             cfg.policy.backend = args.policy_backend
@@ -375,6 +383,7 @@ def _cmd_robot(args) -> int:
             autostart=args.autostart,
             stdin_commands=not args.no_stdin,
             log_interval_s=args.log_interval_s,
+            live=args.live,
         )
         return int(result.get("exit_code", EXIT_OK))
     raise SystemExit(f"unknown robot command: {args.robot_command}")

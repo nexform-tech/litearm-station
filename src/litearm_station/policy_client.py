@@ -119,6 +119,11 @@ class RemoteBouncePolicy:
         self._frame_ts = None
         self._closed = False
 
+    @property
+    def dream_client(self):
+        """The underlying DreamClient once open (carries ``last_timing`` for Live View)."""
+        return self._client
+
     # -- lifecycle ---------------------------------------------------------
 
     def open(self) -> "RemoteBouncePolicy":

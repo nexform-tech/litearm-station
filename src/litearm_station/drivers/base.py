@@ -46,6 +46,14 @@ class ArmDriver(ABC):
     def ball_state(self) -> tuple[np.ndarray, np.ndarray] | None:
         return None
 
+    def reset_ball(self, pos: np.ndarray, vel: np.ndarray | None = None) -> bool:
+        """Place the ball for a new episode; returns False when the driver has no ball."""
+        return False
+
+    def mujoco_scene_snapshot(self):
+        """Optional ``(model, qpos, qvel, time)`` copy for offscreen MuJoCo rendering."""
+        return None
+
     def __enter__(self):
         self.open()
         return self
