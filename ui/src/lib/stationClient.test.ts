@@ -165,6 +165,28 @@ describe('StationClient', () => {
     vi.useRealTimers()
   })
 
+  it('calls current-device and bind-device endpoints', async () => {
+    const fetchImpl = vi.fn(async (url: RequestInfo | URL, _init?: RequestInit) => {
+      if (String(url) === '/api/devices/current') {
+        return new Response(JSON.stringify({ configured: { id: 'dev_1' }, consistent: true, warnings: [] }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ ok: true, device: { id: 'dev_2' } }), { status: 200 })
+    })
+    const client = new StationClient({
+      createSocket: () => new FakeSocket(),
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      autoReconnect: false,
+    })
+    const current = await client.currentDevice()
+    expect(current.consistent).toBe(true)
+    expect(String(fetchImpl.mock.calls[0][0])).toBe('/api/devices/current')
+    const bound = await client.bindDevice('dev_2')
+    expect(bound.device.id).toBe('dev_2')
+    const bindCall = fetchImpl.mock.calls[1]
+    expect(bindCall[1]?.method).toBe('POST')
+    expect(JSON.parse(String(bindCall[1]?.body))).toEqual({ device_id: 'dev_2' })
+  })
+
   it('parses HTTP errors and posts JSON bodies', async () => {
     const fetchImpl = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
       const body = init?.body ? JSON.parse(String(init.body)) : {}

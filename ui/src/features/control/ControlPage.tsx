@@ -5,7 +5,9 @@ import { AlertTriangle } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { useStation, useLogs } from '@/lib/useStation'
+import { stationClient } from '@/lib/stationClient'
 import { formatTime } from '@/lib/utils'
+import type { CurrentDeviceStatus } from '@/lib/types'
 import { JointBar } from './JointBar'
 import { ControlBar } from './ControlBar'
 import { MetricsPanel, type RttPoint } from './MetricsPanel'
@@ -16,6 +18,31 @@ export function ControlPage() {
   const { connected, snapshot, lastError } = useStation()
   const logs = useLogs()
   const [history, setHistory] = useState<RttPoint[]>([])
+  const [deviceCheck, setDeviceCheck] = useState<CurrentDeviceStatus | null>(null)
+  const deviceId = snapshot?.platform.device_id ?? ''
+  const platformOnline = snapshot?.platform.online ?? false
+
+  useEffect(() => {
+    if (!deviceId) {
+      setDeviceCheck(null)
+      return
+    }
+    let cancelled = false
+    const check = async () => {
+      try {
+        const res = await stationClient.currentDevice()
+        if (!cancelled) setDeviceCheck(res)
+      } catch {
+        // keep the previous check result
+      }
+    }
+    void check()
+    const timer = platformOnline ? setInterval(() => void check(), 10000) : undefined
+    return () => {
+      cancelled = true
+      if (timer) clearInterval(timer)
+    }
+  }, [deviceId, platformOnline])
 
   useEffect(() => {
     if (!snapshot) return
@@ -49,6 +76,12 @@ export function ControlPage() {
 
       <Card>
         <CardContent className="space-y-3">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg bg-muted px-3 py-2 text-xs">
+            <span className="text-muted-foreground">{t('control.deviceInfo')}:</span>
+            <span className="mono font-semibold text-foreground">{platform.name || '-'}</span>
+            <span className="mono text-foreground">{platform.serial || '-'}</span>
+            <span className="mono text-muted-foreground">{platform.device_id || '-'}</span>
+          </div>
           <div className="grid grid-cols-2 gap-3 text-xs md:grid-cols-4">
             <div>
               <div className="text-muted-foreground">{t('control.state')}</div>
@@ -89,6 +122,21 @@ export function ControlPage() {
           {station.driver.fault && (
             <div className="rounded-lg bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)]">
               {t('control.fault')}: {station.driver.fault}
+            </div>
+          )}
+          {platform.online && deviceCheck && !deviceCheck.consistent && (
+            <div className="rounded-lg bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)]">
+              <div className="flex items-center gap-1.5 font-semibold">
+                <AlertTriangle className="size-4" />
+                {t('control.consistencyWarning')}
+              </div>
+              {deviceCheck.warnings.length > 0 && (
+                <ul className="mono mt-1 list-disc pl-5">
+                  {deviceCheck.warnings.map((warning, index) => (
+                    <li key={index}>{warning}</li>
+                  ))}
+                </ul>
+              )}
             </div>
           )}
           <ControlBar dryRun={station.dry_run} connected={connected} />

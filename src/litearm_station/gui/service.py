@@ -690,6 +690,8 @@ class StationService:
             platform = {
                 "device_id": self.cfg.robot.id,
                 "serial": self.cfg.robot.serial,
+                "name": self.cfg.robot.name,
+                "model": self.cfg.robot.model,
                 "online": bool(link.connected),
                 "lease_session": link.session_id,
                 "lease_expires_at": lease_expires,
@@ -702,6 +704,8 @@ class StationService:
             platform = {
                 "device_id": self.cfg.robot.id,
                 "serial": self.cfg.robot.serial,
+                "name": self.cfg.robot.name,
+                "model": self.cfg.robot.model,
                 "online": False,
                 "lease_session": "",
                 "lease_expires_at": "",
@@ -788,6 +792,8 @@ class StationService:
     # -- platform / config operations for the GUI ----------------------------------
 
     def _platform_client(self) -> PlatformClient:
+        if self.client is not None:
+            return self.client
         if not self.creds.api_key:
             raise ValueError("API key is missing; log in first")
         return PlatformClient(self.creds.resolved_api_url(self.cfg), self.creds.api_key)
@@ -923,6 +929,108 @@ class StationService:
             project_dir=payload.get("project_dir") or None,
             cameras=camera_map,
         )
+
+    def current_device_status(self) -> dict[str, Any]:
+        """Compare the configured device binding with the platform record."""
+        configured = {
+            "id": self.cfg.robot.id,
+            "serial": self.cfg.robot.serial,
+            "name": self.cfg.robot.name,
+            "model": self.cfg.robot.model,
+        }
+        result: dict[str, Any] = {
+            "configured": configured,
+            "platform": None,
+            "checked": False,
+            "consistent": True,
+            "warnings": [],
+        }
+        warnings: list[str] = []
+        if not configured["id"]:
+            warnings.append("no device is bound in station.yaml")
+            result["warnings"] = warnings
+            result["consistent"] = False
+            return result
+        if not self.creds.api_key:
+            result["checked"] = False
+            return result
+        try:
+            record = self._platform_client().get_device(configured["id"])
+        except PlatformApiError as exc:
+            if exc.status_code == 404:
+                warnings.append(
+                    f"bound device {configured['id']} was not found on the platform (404)"
+                )
+            else:
+                warnings.append(f"platform device check failed: {exc.status_code} {exc.code}: {exc.message}")
+            result["warnings"] = warnings
+            result["consistent"] = False
+            return result
+        except (PlatformUnavailable, ValueError) as exc:
+            result["check_error"] = str(exc)
+            return result
+        result["checked"] = True
+        result["platform"] = record if isinstance(record, dict) else None
+        if isinstance(record, dict):
+            platform_serial = str(record.get("serial") or "")
+            if platform_serial and platform_serial != configured["serial"]:
+                warnings.append(
+                    f"serial mismatch: station.yaml={configured['serial']!r} platform={platform_serial!r}"
+                )
+            platform_name = str(record.get("name") or "")
+            if configured["name"] and platform_name and platform_name != configured["name"]:
+                warnings.append(
+                    f"name mismatch: station.yaml={configured['name']!r} platform={platform_name!r}"
+                )
+        result["warnings"] = warnings
+        result["consistent"] = len(warnings) == 0
+        return result
+
+    def bind_device(self, device_id: str) -> dict[str, Any]:
+        """Bind an existing platform device to station.yaml and restart the service."""
+        device_id = str(device_id or "").strip()
+        if not device_id:
+            raise ValueError("device_id is required")
+        client = self._platform_client()
+        device = client.get_device(device_id)
+        if not isinstance(device, dict) or not device.get("id"):
+            raise ValueError(f"platform returned no device for {device_id!r}")
+        self.cfg.robot.id = str(device["id"])
+        self.cfg.robot.serial = str(device.get("serial") or self.cfg.robot.serial or "")
+        self.cfg.robot.name = str(device.get("name") or self.cfg.robot.name or "")
+        if device.get("model"):
+            self.cfg.robot.model = str(device["model"])
+        if device.get("firmware_version"):
+            self.cfg.robot.firmware_version = str(device["firmware_version"])
+        if device.get("sdk_version"):
+            self.cfg.robot.sdk_version = str(device["sdk_version"])
+        validate_station_config(self.cfg)
+        if self.cfg_path is not None:
+            save_station_config(self.cfg, self.cfg_path)
+        self._log(
+            "info",
+            f"bound device id={self.cfg.robot.id} serial={self.cfg.robot.serial} name={self.cfg.robot.name}",
+        )
+        restarted = False
+        message = ""
+        try:
+            if self._started:
+                self.restart()
+            else:
+                self.start()
+            restarted = True
+        except Exception as exc:  # noqa: BLE001 - keep the server up and report the error
+            self._start_error = str(exc)
+            message = str(exc)
+            self._log("warn", f"service start after bind failed: {exc}")
+        return {
+            "ok": restarted,
+            "device": device,
+            "config": config_to_dict(self.cfg),
+            "restarted": restarted,
+            "state": self.state_value,
+            "message": message,
+        }
 
     def register_setup(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         from ..setup import run_setup

@@ -22,6 +22,8 @@ export interface StationInfo {
 export interface PlatformInfo {
   device_id: string
   serial: string
+  name?: string
+  model?: string
   online: boolean
   lease_session: string
   lease_expires_at: string
@@ -92,6 +94,24 @@ export interface DeviceRecord {
   last_seen_at?: string | null
   model?: string
   capabilities?: Record<string, unknown> | null
+}
+
+export interface CurrentDeviceStatus {
+  configured: { id: string; serial: string; name: string; model: string }
+  platform: DeviceRecord | null
+  checked: boolean
+  consistent: boolean
+  warnings: string[]
+  check_error?: string
+}
+
+export interface BindDeviceResult {
+  ok: boolean
+  device: DeviceRecord
+  config: Record<string, unknown>
+  restarted: boolean
+  state: string
+  message: string
 }
 
 export interface ControlResult {

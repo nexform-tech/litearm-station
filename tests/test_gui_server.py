@@ -58,6 +58,12 @@ class FakePlatformClient:
     def all_devices(self, *, limit=100):
         return list(self.devices.values())
 
+    def get_device(self, device_id):
+        device = self.devices.get(device_id)
+        if device is None:
+            raise PlatformApiError(404, "not_found", f"device {device_id} not found")
+        return dict(device)
+
 
 def make_cfg() -> StationConfig:
     cfg = StationConfig()
@@ -157,6 +163,30 @@ class ServerTest(unittest.TestCase):
         self.assertTrue(origin_allowed("", "127.0.0.1:8765"))
         self.assertTrue(origin_allowed("http://127.0.0.1:8765", "127.0.0.1:8765"))
         self.assertFalse(origin_allowed("http://evil.example", "127.0.0.1:8765"))
+
+    def test_device_current_and_bind_endpoints(self) -> None:
+        self.client.devices["dev_1"] = {"id": "dev_1", "serial": "LA4-A-001", "name": "Test Arm", "model": "LiteArm V4"}
+        self.client.devices["dev_2"] = {"id": "dev_2", "serial": "LA4-B-002", "name": "Second Arm", "model": "LiteArm V4"}
+        with patch.object(self.service, "_platform_client", lambda: self.client):
+            current = self.http.get("/api/devices/current").json()
+            self.assertTrue(current["checked"])
+            self.assertTrue(current["consistent"])
+            self.assertEqual(current["configured"]["id"], "dev_1")
+
+            res = self.http.post("/api/devices/bind", json={"device_id": "dev_2"})
+            self.assertEqual(res.status_code, 200)
+            body = res.json()
+            self.assertTrue(body["ok"], body)
+            self.assertEqual(body["device"]["id"], "dev_2")
+            status = self.http.get("/api/status").json()
+            self.assertEqual(status["platform"]["device_id"], "dev_2")
+            self.assertEqual(status["platform"]["serial"], "LA4-B-002")
+            self.assertEqual(status["platform"]["name"], "Second Arm")
+
+            bad = self.http.post("/api/devices/bind", json={"device_id": ""})
+            self.assertEqual(bad.status_code, 400)
+            missing = self.http.post("/api/devices/bind", json={"device_id": "dev_missing"})
+            self.assertEqual(missing.status_code, 404)
 
     def test_auth_status_devices_discovery(self) -> None:
         status = self.http.get("/api/auth/status").json()

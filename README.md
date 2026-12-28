@@ -85,7 +85,7 @@ cd ui && pnpm dev
   `StationController`（CLI 与 GUI 共用 `gui/service.py` 的 `StationService`）。
 - 日志：`~/.litearm/logs/station.jsonl`（可用 `LITEARM_LOG_DIR` 覆盖），JSONL 轮转写入并实时推送；
   API Key 等敏感值自动脱敏；导出默认写到 `~/.litearm/exports/`（有窗口时弹原生保存对话框）。
-- 接口：`/api/health`、`/api/meta`、`/api/status`、`/api/control`、`/api/devices`、
+- 接口：`/api/health`、`/api/meta`、`/api/status`、`/api/control`、`/api/devices`、`/api/devices/current`、`/api/devices/bind`、
   `/api/auth/status`、`/api/auth/login`、`/api/discovery`、`/api/setup/dry-run`、
   `/api/setup/register`、`/api/config`、`/api/logs`、`/api/export`、`/api/service/restart`、
   `/api/camera/{name}/mjpeg`、`/ws`。

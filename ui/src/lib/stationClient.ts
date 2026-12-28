@@ -1,7 +1,9 @@
 import { logStore as defaultLogStore, type LogStore } from './logStore'
 import type {
   AuthStatus,
+  BindDeviceResult,
   ControlResult,
+  CurrentDeviceStatus,
   DeviceRecord,
   HelloFrame,
   LogEntry,
@@ -267,6 +269,14 @@ export class StationClient {
 
   listDevices() {
     return this.request<{ devices: DeviceRecord[] }>('/api/devices')
+  }
+
+  currentDevice() {
+    return this.request<CurrentDeviceStatus>('/api/devices/current')
+  }
+
+  bindDevice(deviceId: string) {
+    return this.post<BindDeviceResult>('/api/devices/bind', { device_id: deviceId })
   }
 
   discovery() {

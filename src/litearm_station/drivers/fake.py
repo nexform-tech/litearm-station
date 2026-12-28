@@ -7,6 +7,9 @@ import numpy as np
 from .base import ArmDriver, DriverError
 
 NUM_JOINTS = 7
+# Upper bound on recorded commands: the control loop commands every tick
+# (50 Hz by default), so an unbounded list would grow by ~0.8 GB/day.
+MAX_RECORDED_COMMANDS = 1000
 
 
 class FakeArmDriver(ArmDriver):
@@ -53,7 +56,8 @@ class FakeArmDriver(ArmDriver):
         if arr.shape != (NUM_JOINTS,) or not np.isfinite(arr).all():
             raise DriverError(f"invalid 7-DOF target: {arr}")
         self._target = arr.copy()
-        self.commands.append(arr.copy())
+        if len(self.commands) < MAX_RECORDED_COMMANDS:
+            self.commands.append(arr.copy())
         self._torque_off = False
 
     def tick(self) -> None:

@@ -148,6 +148,10 @@ class ControlBody(BaseModel):
     action: str
 
 
+class BindBody(BaseModel):
+    device_id: str
+
+
 class LoginBody(BaseModel):
     api_key: str
     api_url: str = ""
@@ -245,6 +249,18 @@ def create_app(
     def devices(limit: int = 100) -> dict[str, Any]:
         try:
             return {"devices": service.list_devices(limit=limit)}
+        except Exception as exc:  # noqa: BLE001
+            _raise_http(exc)
+            raise
+
+    @app.get("/api/devices/current")
+    def device_current() -> dict[str, Any]:
+        return _jsonable(service.current_device_status())
+
+    @app.post("/api/devices/bind")
+    def device_bind(body: BindBody) -> dict[str, Any]:
+        try:
+            return _jsonable(service.bind_device(body.device_id))
         except Exception as exc:  # noqa: BLE001
             _raise_http(exc)
             raise

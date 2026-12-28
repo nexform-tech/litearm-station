@@ -62,6 +62,12 @@ class FakePlatformClient:
     def all_devices(self, *, limit=100):
         return list(self.devices.values())
 
+    def get_device(self, device_id):
+        device = self.devices.get(device_id)
+        if device is None:
+            raise PlatformApiError(404, "not_found", f"device {device_id} not found")
+        return dict(device)
+
 
 def make_cfg() -> StationConfig:
     cfg = StationConfig()
@@ -327,6 +333,56 @@ class ServiceTest(unittest.TestCase):
         self.assertIn("hello world", Path(jsonl["path"]).read_text(encoding="utf-8"))
         errors = svc.log.query(limit=10, level="error")
         self.assertEqual([e["message"] for e in errors], ["boom"])
+
+    def test_bind_device_restarts_and_checks_consistency(self) -> None:
+        cfg_path = self.tmp / "station.yaml"
+        save_station_config(self.cfg, cfg_path)
+        client = FakePlatformClient()
+        client.devices["dev_1"] = {"id": "dev_1", "serial": "LA4-A-001", "name": "Test Arm", "model": "LiteArm V4"}
+        client.devices["dev_2"] = {"id": "dev_2", "serial": "LA4-B-002", "name": "Second Arm", "model": "LiteArm V4"}
+        svc = self._service(client=client)
+        svc.start()
+        try:
+            status = svc.current_device_status()
+            self.assertTrue(status["checked"])
+            self.assertTrue(status["consistent"], status)
+            self.assertEqual(status["warnings"], [])
+
+            res = svc.bind_device("dev_2")
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(res["restarted"])
+            self.assertEqual(svc.cfg.robot.id, "dev_2")
+            self.assertEqual(svc.cfg.robot.serial, "LA4-B-002")
+            self.assertEqual(svc.cfg.robot.name, "Second Arm")
+            saved = load_station_config(cfg_path)
+            self.assertEqual(saved.robot.id, "dev_2")
+            snap = svc.snapshot()
+            self.assertEqual(snap["platform"]["device_id"], "dev_2")
+            self.assertEqual(snap["platform"]["serial"], "LA4-B-002")
+            self.assertEqual(snap["platform"]["name"], "Second Arm")
+            self.assertEqual(snap["platform"]["model"], "LiteArm V4")
+            self.assertTrue(snap["platform"]["online"])
+
+            # Platform record drift is reported as a warning.
+            client.devices["dev_2"]["serial"] = "LA4-B-999"
+            drift = svc.current_device_status()
+            self.assertFalse(drift["consistent"])
+            self.assertTrue(any("serial mismatch" in w for w in drift["warnings"]))
+
+            # Missing device (404) is reported instead of raising.
+            del client.devices["dev_2"]
+            missing = svc.current_device_status()
+            self.assertFalse(missing["consistent"])
+            self.assertTrue(any("404" in w for w in missing["warnings"]))
+        finally:
+            svc.shutdown()
+
+    def test_current_device_status_without_binding(self) -> None:
+        self.cfg.robot.id = ""
+        svc = self._service()
+        status = svc.current_device_status()
+        self.assertFalse(status["consistent"])
+        self.assertTrue(status["warnings"])
 
     def test_register_setup_saves_and_registers(self) -> None:
         cfg_path = self.tmp / "station.yaml"

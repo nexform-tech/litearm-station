@@ -6,8 +6,11 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { Table, Td, Th } from '@/components/ui/table'
 import { stationClient } from '@/lib/stationClient'
+import { useStation } from '@/lib/useStation'
+import { cn } from '@/lib/utils'
 import type { AuthStatus, DeviceRecord, StationConfigResponse } from '@/lib/types'
 
 interface WizardState {
@@ -72,6 +75,8 @@ function statusTone(status?: string): 'ok' | 'warn' | 'danger' | 'neutral' | 'in
 
 export function DevicesPage() {
   const { t } = useTranslation()
+  const { snapshot } = useStation()
+  const currentDeviceId = snapshot?.platform.device_id ?? ''
   const [auth, setAuth] = useState<AuthStatus | null>(null)
   const [devices, setDevices] = useState<DeviceRecord[]>([])
   const [devicesError, setDevicesError] = useState('')
@@ -82,6 +87,7 @@ export function DevicesPage() {
   const [wizard, setWizard] = useState<WizardState>(EMPTY_WIZARD)
   const [dryRunOutput, setDryRunOutput] = useState<string[]>([])
   const [registerResult, setRegisterResult] = useState<string>('')
+  const [confirmRegister, setConfirmRegister] = useState(false)
   const [busy, setBusy] = useState(false)
   const wizardPrefilled = useRef(false)
 
@@ -200,6 +206,23 @@ export function DevicesPage() {
       await loadDevices()
     } catch (err) {
       toast.error(`${t('devices.registrationFailed')}: ${errorText(err)}`)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const onBind = async (device: DeviceRecord) => {
+    setBusy(true)
+    try {
+      const res = await stationClient.bindDevice(device.id)
+      if (res.ok) {
+        toast.success(`${t('devices.boundOk')}: ${device.name || device.serial || device.id}`)
+      } else {
+        toast.error(`${t('devices.bindFailed')}: ${res.message}`)
+      }
+      await loadDevices()
+    } catch (err) {
+      toast.error(`${t('devices.bindFailed')}: ${errorText(err)}`)
     } finally {
       setBusy(false)
     }
@@ -343,7 +366,7 @@ export function DevicesPage() {
               <Button variant="outline" onClick={onDryRun} disabled={busy}>
                 {t('devices.dryRunTest')}
               </Button>
-              <Button onClick={onRegister} disabled={busy || !wizard.serial.trim()}>
+              <Button onClick={() => setConfirmRegister(true)} disabled={busy || !wizard.serial.trim()}>
                 {t('devices.saveAndRegister')}
               </Button>
             </div>
@@ -379,11 +402,15 @@ export function DevicesPage() {
                   <Th>{t('devices.colVia')}</Th>
                   <Th>{t('devices.colLastSeen')}</Th>
                   <Th>{t('devices.colCapabilities')}</Th>
+                  <Th>{t('devices.colCurrent')}</Th>
+                  <Th>{t('devices.colActions')}</Th>
                 </tr>
               </thead>
               <tbody>
-                {devices.map((device) => (
-                  <tr key={device.id}>
+                {devices.map((device) => {
+                  const isCurrent = device.id === currentDeviceId
+                  return (
+                  <tr key={device.id} className={cn(isCurrent && 'bg-[var(--accent-soft)]/40')}>
                     <Td className="mono text-xs">{device.id}</Td>
                     <Td>{device.name ?? '-'}</Td>
                     <Td className="mono text-xs">{device.serial ?? '-'}</Td>
@@ -395,13 +422,58 @@ export function DevicesPage() {
                     <Td className="mono max-w-xs truncate text-[0.65rem]">
                       {device.capabilities ? JSON.stringify(device.capabilities) : '-'}
                     </Td>
+                    <Td>
+                      {isCurrent ? (
+                        <Badge tone="ok">{t('devices.currentBadge')}</Badge>
+                      ) : (
+                        <span className="text-xs text-muted-foreground">-</span>
+                      )}
+                    </Td>
+                    <Td>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => void onBind(device)}
+                        disabled={busy || isCurrent || !auth?.configured}
+                      >
+                        {t('devices.bindDevice')}
+                      </Button>
+                    </Td>
                   </tr>
-                ))}
+                  )
+                })}
               </tbody>
             </Table>
           )}
         </CardContent>
       </Card>
+
+      <Dialog open={confirmRegister} onOpenChange={setConfirmRegister}>
+        <DialogContent>
+          <DialogTitle>{t('devices.registerConfirmTitle')}</DialogTitle>
+          <DialogDescription>
+            {t('devices.registerConfirmBody')}{' '}
+            <span className="mono text-foreground">
+              {wizard.serial.trim()}
+              {wizard.name.trim() ? ` / ${wizard.name.trim()}` : ''}
+            </span>
+          </DialogDescription>
+          <div className="mt-4 flex justify-end gap-2">
+            <Button variant="outline" onClick={() => setConfirmRegister(false)}>
+              {t('common.cancel')}
+            </Button>
+            <Button
+              onClick={() => {
+                setConfirmRegister(false)
+                void onRegister()
+              }}
+              disabled={busy}
+            >
+              {t('common.confirm')}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
     </div>
   )
 }
