@@ -96,3 +96,12 @@ jobs:
           print("drivers", sorted(drivers))
           print("camera_types", cameras)
           PY
+
+  test:
+    name: test
+    runs-on: ubuntu-22.04
+    needs: [gates, core, drivers]
+    timeout-minutes: 5
+    steps:
+      - name: All required jobs passed
+        run: echo "gates, core tests and driver package tests passed"
