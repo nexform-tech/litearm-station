@@ -17,6 +17,7 @@ from litearm_station.config import (
     ConfigError,
     Credentials,
     StationConfig,
+    capabilities,
     config_from_dict,
     config_to_dict,
 )
@@ -49,8 +50,17 @@ class FakeLiveClient:
         self.callbacks: list[tuple] = []
         self.streams_calls: list[dict] = []
         self.prompt: str | None = None
+        self.model: tuple | None = (None, None)
+        self.model_error: Exception | None = None
+        self.get_model_calls = 0
         self.closed = False
         self.linked = True
+
+    def get_model(self):
+        self.get_model_calls += 1
+        if self.model_error is not None:
+            raise self.model_error
+        return self.model
 
     def register_callback(self, callback, *, home=False, reset=False, prompt=False) -> None:
         self.callbacks.append((callback, home, reset, prompt))
@@ -200,6 +210,254 @@ class BridgeTest(unittest.TestCase):
         finally:
             bridge.close()
 
+    def test_model_fixed_false_start_reads_selection_and_reports_it(self) -> None:
+        cfg = self._cfg()
+        cfg.live.model_fixed = False
+        cfg.live.model = "local/default-model"
+        cfg.policy.checkpoint = "local/policy-default"
+        creds = Credentials(api_key="lta_key", gateway_url="http://127.0.0.1:8080")
+        calls: list[tuple] = []
+
+        def handler(command: str, *, selection=None) -> dict:
+            calls.append((command, selection))
+            return {"ok": True, "state": "running" if command == "start" else "idle"}
+
+        client = FakeLiveClient(streams=[])
+        client.model = ("public/other-model", "eef")
+        factory_kwargs: list[dict] = []
+
+        def factory(*args, **kwargs):
+            factory_kwargs.append(kwargs)
+            return client
+
+        bridge = LiveViewBridge(
+            cfg, creds, command_handler=handler, client_factory=factory,
+            cameras={"top": StaticCamera()},
+        )
+        bridge.start()
+        try:
+            self.assertTrue(self._wait(lambda: len(client.callbacks) == 1))
+            self.assertEqual(factory_kwargs[0]["model_fixed"], False)
+            self.assertIsNone(factory_kwargs[0]["dream_client"])
+            callback = client.callbacks[0][0]
+            self.assertEqual(callback(SimpleNamespace(value="start")), {"state": "running"})
+            self.assertEqual(client.get_model_calls, 1)
+            self.assertEqual(len(calls), 1)
+            command, selection = calls[0]
+            self.assertEqual(command, "start")
+            self.assertEqual(selection.checkpoint, "public/other-model")
+            self.assertEqual(selection.action_space, "eef")
+            self.assertEqual(selection.as_tuple(), ("public/other-model", "eef"))
+            self.assertTrue(
+                self._wait(lambda: any(
+                    call["model"] == ("public/other-model", "eef")
+                    for call in client.streams_calls
+                ))
+            )
+            stats = bridge.stats()
+            self.assertEqual(stats["model"], "public/other-model")
+            self.assertEqual(stats["action_space"], "eef")
+            self.assertFalse(stats["model_fixed"])
+            self.assertTrue(stats["supports_model_selection"])
+        finally:
+            bridge.close()
+
+    def test_model_fixed_false_empty_selection_keeps_current_model(self) -> None:
+        cfg = self._cfg()
+        cfg.live.model_fixed = False
+        cfg.live.model = "local/default-model"
+        creds = Credentials(api_key="lta_key", gateway_url="http://127.0.0.1:8080")
+        commands: list[str] = []
+
+        def handler(command: str, *, selection=None) -> dict:
+            commands.append(command)
+            self.assertIsNone(selection)
+            return {"ok": True, "state": "running"}
+
+        client = FakeLiveClient(streams=[])
+        client.model = (None, None)
+        bridge = LiveViewBridge(
+            cfg, creds, command_handler=handler,
+            client_factory=lambda *a, **k: client, cameras={"top": StaticCamera()},
+        )
+        bridge.start()
+        try:
+            self.assertTrue(self._wait(lambda: len(client.callbacks) == 1))
+            self.assertEqual(bridge._on_event(SimpleNamespace(value="start")), {"state": "running"})
+            self.assertEqual(commands, ["start"])
+            self.assertEqual(client.get_model_calls, 1)
+            self.assertTrue(self._wait(lambda: bool(client.streams_calls)))
+            self.assertEqual(client.streams_calls[-1]["model"], ("local/default-model", None))
+        finally:
+            bridge.close()
+
+    def test_model_fixed_false_invalid_selection_is_rejected_safely(self) -> None:
+        cfg = self._cfg()
+        cfg.live.model_fixed = False
+        cfg.live.model = "local/default-model"
+        creds = Credentials(api_key="lta_key", gateway_url="http://127.0.0.1:8080")
+        invalid_selections = [
+            ("", None),
+            ("   ", None),
+            (None, "joint"),
+            ("model", "cartesian"),
+            ("model", 7),
+            (123, "joint"),
+            ("x" * 129, None),
+            "bad-shape",
+        ]
+        for selection in invalid_selections:
+            commands: list[tuple] = []
+
+            def handler(command: str, *, selection=None) -> dict:
+                commands.append((command, selection))
+                return {"ok": True, "state": "running"}
+
+            client = FakeLiveClient(streams=[])
+            client.model = selection
+            bridge = LiveViewBridge(
+                cfg, creds, command_handler=handler,
+                client_factory=lambda *a, **k: client, cameras={"top": StaticCamera()},
+            )
+            bridge.update_robot(status="idle")
+            bridge.start()
+            try:
+                self.assertTrue(self._wait(lambda: len(client.callbacks) == 1))
+                result = bridge._on_event(SimpleNamespace(value="start"))
+                self.assertIn("error", result, msg=f"selection={selection!r}")
+                self.assertEqual(commands, [], msg=f"selection={selection!r}")
+                self.assertEqual(bridge.model_state(), ("local/default-model", None))
+            finally:
+                bridge.close()
+
+        # get_model() failing must also refuse Start instead of raising.
+        commands = []
+
+        def handler(command: str, *, selection=None) -> dict:
+            commands.append(command)
+            return {"ok": True, "state": "running"}
+
+        client = FakeLiveClient(streams=[])
+        client.model_error = RuntimeError("bad link")
+        bridge = LiveViewBridge(
+            cfg, creds, command_handler=handler,
+            client_factory=lambda *a, **k: client, cameras={"top": StaticCamera()},
+        )
+        bridge.start()
+        try:
+            self.assertTrue(self._wait(lambda: len(client.callbacks) == 1))
+            result = bridge._on_event(SimpleNamespace(value="start"))
+            self.assertIn("get_model failed", result["error"])
+            self.assertEqual(commands, [])
+        finally:
+            bridge.close()
+
+    def test_model_fixed_false_none_from_get_model_is_empty_selection(self) -> None:
+        cfg = self._cfg()
+        cfg.live.model_fixed = False
+        cfg.live.model = "local/default-model"
+        creds = Credentials(api_key="lta_key", gateway_url="http://127.0.0.1:8080")
+        commands: list[tuple] = []
+
+        def handler(command: str, *, selection=None) -> dict:
+            commands.append((command, selection))
+            return {"ok": True, "state": "running"}
+
+        client = FakeLiveClient(streams=[])
+        client.model = None
+        bridge = LiveViewBridge(
+            cfg, creds, command_handler=handler,
+            client_factory=lambda *a, **k: client, cameras={"top": StaticCamera()},
+        )
+        bridge.start()
+        try:
+            self.assertTrue(self._wait(lambda: len(client.callbacks) == 1))
+            self.assertEqual(bridge._on_event(SimpleNamespace(value="start")), {"state": "running"})
+            self.assertEqual(commands, [("start", None)])
+        finally:
+            bridge.close()
+
+    def test_legacy_handler_rejects_non_matching_selection_but_allows_same_model(self) -> None:
+        cfg = self._cfg()
+        cfg.live.model_fixed = False
+        cfg.live.model = "local/default-model"
+        creds = Credentials(api_key="lta_key", gateway_url="http://127.0.0.1:8080")
+        commands: list[str] = []
+
+        def legacy_handler(command: str) -> dict:  # no selection keyword
+            commands.append(command)
+            return {"ok": True, "state": "running"}
+
+        client = FakeLiveClient(streams=[])
+        bridge = LiveViewBridge(
+            cfg, creds, command_handler=legacy_handler,
+            client_factory=lambda *a, **k: client, cameras={"top": StaticCamera()},
+        )
+        bridge.start()
+        try:
+            self.assertTrue(self._wait(lambda: len(client.callbacks) == 1))
+            client.model = ("public/other-model", "joint")
+            result = bridge._on_event(SimpleNamespace(value="start"))
+            self.assertIn("not supported", result["error"])
+            self.assertEqual(commands, [])
+            self.assertEqual(bridge.model_state(), ("local/default-model", None))
+
+            # The configured model with joint (or no) action space is what the fixed
+            # station already runs, so it can start without controller support.
+            client.model = ("local/default-model", "joint")
+            self.assertEqual(bridge._on_event(SimpleNamespace(value="start")), {"state": "running"})
+            self.assertEqual(commands, ["start"])
+            self.assertEqual(bridge.model_state(), ("local/default-model", "joint"))
+            self.assertTrue(
+                self._wait(lambda: any(
+                    call["model"] == ("local/default-model", "joint")
+                    for call in client.streams_calls
+                ))
+            )
+
+            # Same model but eef is not what the joint controller runs: refuse.
+            client.model = ("local/default-model", "eef")
+            result = bridge._on_event(SimpleNamespace(value="start"))
+            self.assertIn("not supported", result["error"])
+            self.assertEqual(commands, ["start"])
+        finally:
+            bridge.close()
+
+    def test_model_fixed_true_does_not_call_get_model(self) -> None:
+        cfg = self._cfg()
+        creds = Credentials(api_key="lta_key", gateway_url="http://127.0.0.1:8080")
+        client = FakeLiveClient(streams=[])
+        client.model = ("public/other-model", "eef")
+        bridge = LiveViewBridge(
+            cfg, creds, command_handler=lambda command: {"ok": True, "state": "running"},
+            client_factory=lambda *a, **k: client, cameras={"top": StaticCamera()},
+        )
+        bridge.start()
+        try:
+            self.assertTrue(self._wait(lambda: len(client.callbacks) == 1))
+            self.assertEqual(bridge._on_event(SimpleNamespace(value="start")), {"state": "running"})
+            self.assertEqual(client.get_model_calls, 0)
+            self.assertEqual(bridge.model_state(), (cfg.policy.checkpoint, None))
+        finally:
+            bridge.close()
+
+    def test_set_running_model_updates_reported_model(self) -> None:
+        cfg = self._cfg()
+        creds = Credentials(api_key="lta_key", gateway_url="http://127.0.0.1:8080")
+        client = FakeLiveClient(streams=[])
+        bridge = LiveViewBridge(
+            cfg, creds, client_factory=lambda *a, **k: client, cameras={"top": StaticCamera()},
+        )
+        bridge.set_running_model("public/switched", "joint")
+        self.assertEqual(bridge.model_state(), ("public/switched", "joint"))
+        bridge._publish_once(client)
+        self.assertEqual(client.streams_calls[-1]["model"], ("public/switched", "joint"))
+        with self.assertRaises(ValueError):
+            bridge.set_running_model("public/switched", "cartesian")
+        # Empty checkpoint falls back to the configured model, action space resets.
+        bridge.set_running_model("", None)
+        self.assertEqual(bridge.model_state(), (cfg.policy.checkpoint, None))
+
     def test_missing_robot_id_raises(self) -> None:
         cfg = self._cfg()
         cfg.robot.id = ""
@@ -258,6 +516,49 @@ class LiveConfigTest(unittest.TestCase):
         cfg.cameras["top"] = CameraConfig(type="bogus")
         with self.assertRaises(ConfigError):
             config_from_dict(config_to_dict(cfg))
+
+    def test_model_fixed_false_round_trips_and_validates_companion_fields(self) -> None:
+        cfg = StationConfig()
+        cfg.live.enabled = True
+        cfg.live.model_fixed = False
+        cfg.live.model = "local/default-model"
+        loaded = config_from_dict(config_to_dict(cfg))
+        self.assertFalse(loaded.live.model_fixed)
+        self.assertEqual(loaded.live.model, "local/default-model")
+        self.assertTrue(capabilities(loaded)["supports_model_selection"])
+        self.assertFalse(capabilities(loaded)["model_fixed"])
+        self.assertFalse(capabilities(StationConfig())["supports_model_selection"])
+
+        # A non-boolean model_fixed is rejected instead of being treated as truthy.
+        bad = config_to_dict(StationConfig())
+        bad["live"]["model_fixed"] = "false"
+        with self.assertRaises(ConfigError):
+            config_from_dict(bad)
+
+        bad = config_to_dict(StationConfig())
+        bad["live"]["face_blur"] = "yes"
+        with self.assertRaises(ConfigError):
+            config_from_dict(bad)
+
+        bad = config_to_dict(StationConfig())
+        bad["live"]["model"] = 123
+        with self.assertRaises(ConfigError):
+            config_from_dict(bad)
+
+        # model_fixed=false needs a resolvable fallback model for Starts without a choice.
+        bad = config_to_dict(StationConfig())
+        bad["live"]["model_fixed"] = False
+        bad["live"]["model"] = ""
+        bad["policy"]["checkpoint"] = ""
+        with self.assertRaises(ConfigError):
+            config_from_dict(bad)
+
+        # policy.checkpoint alone is an acceptable fallback.
+        ok = config_to_dict(StationConfig())
+        ok["live"]["model_fixed"] = False
+        ok["live"]["model"] = ""
+        ok["policy"]["checkpoint"] = "local/policy-fallback"
+        self.assertTrue(config_from_dict(ok).live.model_fixed is False)
 
 
 class FakeBridge:

@@ -68,6 +68,7 @@ live:
   model: local/litearm-pingpong-v3-7750
   prompt: bounce
   face_blur: false
+  # true: 页面只展示固定模型；false: 允许页面选择模型/动作空间（Start 时读取 get_model()）
   model_fixed: true
 driver:
   backend: litearm

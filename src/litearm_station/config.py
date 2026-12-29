@@ -440,12 +440,28 @@ def validate_camera_config(cam: CameraConfig, label: str) -> None:
 
 def validate_live_config(cfg: StationConfig) -> None:
     live = cfg.live
-    if not isinstance(live.fps, int) or not 1 <= live.fps <= 60:
+    for name in ("enabled", "face_blur", "model_fixed"):
+        if not isinstance(getattr(live, name), bool):
+            raise ConfigError(f"live.{name} must be a boolean")
+    for name in ("robot_id", "relay_url", "model", "prompt"):
+        if not isinstance(getattr(live, name), str):
+            raise ConfigError(f"live.{name} must be a string")
+    if not isinstance(live.fps, int) or isinstance(live.fps, bool) or not 1 <= live.fps <= 60:
         raise ConfigError("live.fps must be an integer in [1, 60]")
+    if not isinstance(cfg.policy.checkpoint, str):
+        raise ConfigError("policy.checkpoint must be a string")
     if not live.model_fixed:
-        raise ConfigError(
-            "live.model_fixed=false is not supported yet: the station runs one fixed model"
-        )
+        # Viewers may pick a model at Start; a Start without a selection keeps the
+        # configured model, so a fallback checkpoint must always be resolvable.
+        fallback = live.model.strip() or cfg.policy.checkpoint.strip()
+        if not fallback:
+            raise ConfigError(
+                "live.model_fixed=false needs a fallback model: set live.model or policy.checkpoint"
+            )
+        if len(fallback) > 128:
+            raise ConfigError("live fallback checkpoint must be at most 128 characters")
+    if not isinstance(live.cameras, (list, tuple)):
+        raise ConfigError("live.cameras must be a list of camera names")
     seen: set[str] = set()
     for name in live.cameras:
         if not isinstance(name, str) or not name:
@@ -518,6 +534,9 @@ def capabilities(cfg: StationConfig) -> dict[str, Any]:
     if cfg.policy.checkpoint:
         caps["policy_checkpoint"] = cfg.policy.checkpoint
     caps["live"] = bool(cfg.live.enabled)
+    # Live View shows the model/action-space selector only for stations that opt in.
+    caps["model_fixed"] = bool(cfg.live.model_fixed)
+    caps["supports_model_selection"] = not bool(cfg.live.model_fixed)
     return caps
 
 

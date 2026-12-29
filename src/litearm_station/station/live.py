@@ -16,9 +16,11 @@ from __future__ import annotations
 
 import base64
 import collections
+import inspect
 import os
 import threading
 import time
+from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
 from ..config import CameraConfig, Credentials, StationConfig
@@ -27,6 +29,46 @@ from ..settings import ensure_dream_importable
 
 # Camera used when live is enabled but no camera is configured (fake driver / demos).
 FALLBACK_CAMERA_NAME = "camera"
+
+# Action spaces the Live View protocol accepts (see dream.live._ACTION_SPACES).
+LIVE_ACTION_SPACES = ("eef", "joint")
+CHECKPOINT_MAX_CHARS = 128
+
+
+@dataclass(frozen=True)
+class LiveModelSelection:
+    """Model a viewer chose with Start on a ``live.model_fixed=false`` station.
+
+    Interface with the control loop (B12): the bridge hands this to the command handler as
+    ``handler(command, selection=LiveModelSelection(...))`` for a Start that names a model.
+    The handler must return ``ok: False`` (or raise) if it cannot run the selection; once the
+    switch actually succeeds it may call :meth:`LiveViewBridge.set_running_model`.
+    """
+
+    checkpoint: str | None = None
+    action_space: str | None = None
+
+    def as_tuple(self) -> tuple[str | None, str | None]:
+        return (self.checkpoint, self.action_space)
+
+
+def _handler_accepts_selection(handler: Callable[..., Any] | None) -> bool:
+    """True when the command handler can take the ``selection=`` keyword."""
+    if handler is None:
+        return False
+    try:
+        signature = inspect.signature(handler)
+    except (TypeError, ValueError):
+        return False
+    for param in signature.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == "selection" and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
 
 
 class LiveBridgeError(Exception):
@@ -69,6 +111,9 @@ class LiveViewBridge:
         self.robot_id = (cfg.live.robot_id or device_id or cfg.robot.id).strip()
         self.relay_url = (cfg.live.relay_url or creds.resolved_gateway_url(cfg)).rstrip("/")
         self.model = (cfg.live.model or cfg.policy.checkpoint).strip()
+        # Model the station is actually running, as reported to the page.
+        self._active_model: tuple[str | None, str | None] = (self.model or None, None)
+        self._accepts_selection = _handler_accepts_selection(command_handler)
         self._cameras: dict[str, Any] = self._build_cameras(cameras)
         self._camera_names = list(self._cameras.keys())
         self._arm_name, _ = cfg.primary_arm()
@@ -177,6 +222,33 @@ class LiveViewBridge:
                 client.dream_client = dream_client
             except Exception:  # noqa: BLE001
                 pass
+
+    def set_running_model(
+        self,
+        checkpoint: str | None = None,
+        action_space: str | None = None,
+    ) -> None:
+        """Reports the model the control loop is actually running (B12 calls this after a switch).
+
+        ``checkpoint`` empty/None falls back to the configured model; ``action_space`` must be
+        ``"eef"``, ``"joint"`` or None.
+        """
+        if action_space is not None and action_space not in LIVE_ACTION_SPACES:
+            raise ValueError(
+                f"action_space must be one of {LIVE_ACTION_SPACES} or None, got {action_space!r}"
+            )
+        cp = (checkpoint or "").strip() or self.model or None
+        with self._lock:
+            self._active_model = (cp, action_space)
+
+    def _set_active_model(self, checkpoint: str | None, action_space: str | None) -> None:
+        cp = (checkpoint or "").strip() or self.model or None
+        with self._lock:
+            self._active_model = (cp, action_space)
+
+    def model_state(self) -> tuple[str | None, str | None]:
+        with self._lock:
+            return self._active_model
 
     # -- publish thread ------------------------------------------------------------
 
@@ -291,6 +363,7 @@ class LiveViewBridge:
             error = self._error
             joints = self._joints
             task = self._task
+            active_model = self._active_model
         arms = {self._arm_name: (joints, 0.0)} if joints is not None else None
         client.stream(
             obs,
@@ -298,10 +371,66 @@ class LiveViewBridge:
             arms=arms,
             error=error,
             prompt=task or None,
-            model=(self.model or None, None),
+            model=active_model,
         )
 
     # -- viewer events -------------------------------------------------------------
+
+    def _read_model_selection(
+        self, client: Any
+    ) -> tuple[LiveModelSelection | None, str | None]:
+        """Reads the viewer's model choice from ``client.get_model()`` for a Start.
+
+        Returns ``(selection, error)``: ``(None, None)`` for an empty selection (keep the
+        currently running model), an error string when the selection is malformed or
+        unsupported by the protocol, otherwise the validated selection.
+        """
+        try:
+            raw = client.get_model()
+        except Exception as exc:  # noqa: BLE001 - report to the page, never crash the link thread
+            return None, f"get_model failed: {type(exc).__name__}: {exc}"
+        if raw is None:
+            return None, None
+        if not isinstance(raw, (tuple, list)) or len(raw) != 2:
+            return None, "invalid model selection: expected (checkpoint, action_space)"
+        checkpoint_raw, action_space_raw = raw
+        action_space: str | None = None
+        if action_space_raw is not None:
+            if not isinstance(action_space_raw, str):
+                return None, "invalid action_space: expected 'eef', 'joint' or None"
+            action_space = action_space_raw.strip()
+            if action_space not in LIVE_ACTION_SPACES:
+                return None, (
+                    f"invalid action_space {action_space_raw!r}: expected one of "
+                    f"{LIVE_ACTION_SPACES}"
+                )
+        checkpoint: str | None = None
+        if checkpoint_raw is not None:
+            if not isinstance(checkpoint_raw, str):
+                return None, "invalid checkpoint: expected a string"
+            checkpoint = checkpoint_raw.strip()
+            if not checkpoint:
+                return None, "invalid checkpoint: empty"
+            if len(checkpoint) > CHECKPOINT_MAX_CHARS:
+                return None, (
+                    f"invalid checkpoint: longer than {CHECKPOINT_MAX_CHARS} characters"
+                )
+        if checkpoint is None:
+            if action_space is not None:
+                return None, "invalid model selection: action_space requires a checkpoint"
+            return None, None
+        return LiveModelSelection(checkpoint=checkpoint, action_space=action_space), None
+
+    def _matches_current_model(self, selection: LiveModelSelection) -> bool:
+        """Whether the fixed station policy can truthfully run this selection as-is.
+
+        The bounce policy consumes 7 joint targets, so ``joint`` (or an unspecified space)
+        on the configured checkpoint is already what the station runs.
+        """
+        return selection.checkpoint == (self.model or None) and selection.action_space in (
+            None,
+            "joint",
+        )
 
     def _on_event(self, event: Any) -> dict[str, Any] | None:
         value = getattr(event, "value", str(event))
@@ -311,7 +440,29 @@ class LiveViewBridge:
                 prompt = client.get_prompt()
                 if prompt:
                     self.set_task(prompt)
-            return self._dispatch_command("start")
+            selection: LiveModelSelection | None = None
+            if client is not None and not self.cfg.live.model_fixed:
+                selection, error = self._read_model_selection(client)
+                if error is not None:
+                    self._log("warn", f"live start rejected: {error}")
+                    return {"state": self._display_state(), "error": error}
+            if selection is None:
+                return self._dispatch_command("start")
+            if not self._accepts_selection:
+                if not self._matches_current_model(selection):
+                    error = (
+                        "model selection is not supported by this station controller: "
+                        f"requested checkpoint {selection.checkpoint!r} "
+                        f"action_space {selection.action_space!r}"
+                    )
+                    self._log("warn", f"live start rejected: {error}")
+                    return {"state": self._display_state(), "error": error}
+                result = self._dispatch_command("start")
+            else:
+                result = self._dispatch_command("start", selection=selection)
+            if self._command_ok(result):
+                self._set_active_model(selection.checkpoint, selection.action_space)
+            return result
         if value == "end":
             return self._dispatch_command("stop")
         if value == "home":
@@ -328,17 +479,31 @@ class LiveViewBridge:
             return {"state": self._status}
         return None
 
+    @staticmethod
+    def _command_ok(result: Any) -> bool:
+        if isinstance(result, Mapping):
+            if result.get("ok") is False:
+                return False
+            if result.get("error"):
+                return False
+        return True
+
     def _display_state(self, state_value: str | None = None) -> str:
         with self._lock:
             current = self._status
         mapped = map_station_state(state_value) if state_value is not None else current
         return mapped if mapped in ("idle", "running", "error") else current
 
-    def _dispatch_command(self, command: str) -> dict[str, Any] | None:
+    def _dispatch_command(
+        self, command: str, *, selection: LiveModelSelection | None = None
+    ) -> dict[str, Any] | None:
         if self.command_handler is None:
             return {"state": self._display_state(), "error": "station command handler is not attached"}
         try:
-            result = self.command_handler(command)
+            if selection is not None and self._accepts_selection:
+                result = self.command_handler(command, selection=selection)
+            else:
+                result = self.command_handler(command)
         except Exception as exc:  # noqa: BLE001 - report to the page, keep running
             return {"state": self._display_state(), "error": f"{type(exc).__name__}: {exc}"}
         if isinstance(result, Mapping):
@@ -364,6 +529,7 @@ class LiveViewBridge:
         with self._lock:
             task = self._task
             status = self._status
+            active_model = self._active_model
         connected = bool(client_stats.get("linked")) if isinstance(client_stats, dict) else False
         return {
             "enabled": True,
@@ -371,7 +537,10 @@ class LiveViewBridge:
             "connected": connected,
             "robot_id": self.robot_id,
             "relay_url": self.relay_url,
-            "model": self.model,
+            "model": active_model[0],
+            "action_space": active_model[1],
+            "model_fixed": bool(self.cfg.live.model_fixed),
+            "supports_model_selection": not bool(self.cfg.live.model_fixed),
             "task": task,
             "status": status,
             "streams": list(client_stats.get("streams") or []) if client_stats else [],

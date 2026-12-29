@@ -76,7 +76,11 @@ litearm robot up --no-live                                 # 强制关闭 Live V
 
 - `live`: `enabled`（默认 false）、`robot_id`（空用 `robot.id`，即平台设备 id）、`relay_url`
   （空用 credentials 的 `gateway_url`）、`cameras`（空用全部 `cameras`）、`fps`、`model`
-  （空用 `policy.checkpoint`）、`prompt`（默认任务文本）、`face_blur`、`model_fixed`（第一版必须 true）。
+  （空用 `policy.checkpoint`）、`prompt`（默认任务文本）、`face_blur`、`model_fixed`（默认 true：
+  页面只展示固定模型；设 false 时 Start 会读取查看者在页面选择的 `(checkpoint, action_space)`，
+  经 `command_handler(command, selection=LiveModelSelection(...))` 交给控制环，并在状态流中上报
+  实际运行的模型；`live.model`/`policy.checkpoint` 作为未选择时的回退模型，须至少有一个非空）。
+  心跳/注册的 `capabilities` 会带 `model_fixed` 与 `supports_model_selection`，供平台决定是否展示选择器。
 - `cameras.<name>`: `type`（`""`/`v4l2`/`fake`/`mujoco`）、`width`/`height`；`mujoco` 用
   `scene_camera` 指定场景命名相机，或同时给 `lookat/distance/azimuth/elevation` 用自由相机。
 - `driver.realtime`（MuJoCo 按墙钟 50Hz 步进）、`station.ball_drop_height_m` 与
