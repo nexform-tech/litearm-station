@@ -1,41 +1,44 @@
-"""Inference communication layer: platform-backed drop-in for ``NumpyMLPPolicy``.
+"""Generic inference layer over the official ``dreamlabs-client``.
 
-``RemoteBouncePolicy(obs[27]) -> raw_action[7]`` has the same call contract as
-``rebot_lab.policy_io.NumpyMLPPolicy``. It turns the 27-dim observation built by
-``litearm_deploy_bounce.py`` back into the five named state parts the platform
-model expects, calls ``dreamlabs-client`` -> inference ``/v1/get_action`` ->
-``litearm_pingpong`` provider -> model-online ``/act``, and returns the raw
-7-dim ``bounce_action``.
-
-obs layout (see run_mujoco_episodes / run_real_episodes)::
-
-    obs[0:7]   = q - ready
-    obs[7:14]  = dq
-    obs[14:17] = ball_pos - READY_CENTER
-    obs[17:20] = ball_vel
-    obs[20:27] = last_raw_action
-
-model-online subtracts its own offsets (``ready`` and ``READY_CENTER``) from
-``arm_q`` and ``ball_pos``, so the client must restore the absolute quantities
-before sending; otherwise the offset is applied twice.
+The client knows no task and no robot: it opens a DreamLabs session for a
+checkpoint, reads the model's ``embodiment_config`` (``state`` / ``action`` part
+spans, ``video`` roles) from ``GET /v1/models``, sends one observation tick as
+``state.<part>`` plus ``video.<role>`` frames and receives the action chunk split
+by ``action`` parts.  When the model record carries no ``embodiment_config`` the
+caller's fallback config (from ``station.yaml``) is used instead.
 """
 
 from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
+from typing import Any, Mapping
 
 import numpy as np
 
 from . import settings as _settings
+from .station.safety import SafetyError
+from .station.tasks import (
+    default_embodiment_config,
+    parse_action_spans,
+    parse_state_spans,
+    validate_state_spans,
+)
 
-OBS_DIM = 27
-ACTION_DIM = 7
-ACTION_KEY = "action.bounce_action"
+# 1x1 white JPEG used as a placeholder frame when a camera role has no live frame.
+_PLACEHOLDER_FRAME_B64 = (
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRof"
+    "Hh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAHwAA"
+    "AQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQR"
+    "BRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RF"
+    "RkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ip"
+    "qrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/9oACAEB"
+    "AAA/APn/2Q=="
+)
 
 
 class PolicyError(Exception):
-    """Base error raised by RemoteBouncePolicy."""
+    """Base error raised by the remote policy."""
 
 
 class PolicyUnavailable(PolicyError):
@@ -106,22 +109,85 @@ class PolicyStats:
         }
 
 
-class RemoteBouncePolicy:
-    """``obs[27] -> raw_action[7]`` backed by the platform inference chain."""
+@dataclass(frozen=True)
+class EmbodimentSpec:
+    """Validated view of an ``embodiment_config``."""
 
-    def __init__(self, cfg: _settings.Settings, ready: np.ndarray, ready_center: np.ndarray):
+    config: dict[str, Any]
+    state_spans: tuple[tuple[str, int, int], ...]
+    action_spans: tuple[tuple[str, int, int], ...]
+    state_width: int
+    action_width: int
+    video_roles: tuple[str, ...]
+
+    @classmethod
+    def from_config(cls, config: Mapping[str, Any]) -> "EmbodimentSpec":
+        try:
+            state_spans = parse_state_spans(config)
+            if not state_spans:
+                raise PolicyFatal("embodiment_config.state must name at least one part")
+            state_width = validate_state_spans(state_spans)
+            action_spans = parse_action_spans(config)
+            if not action_spans:
+                raise PolicyFatal("embodiment_config.action must name at least one part")
+            action_width = validate_state_spans(action_spans)
+        except SafetyError as exc:
+            raise PolicyFatal(f"invalid embodiment_config: {exc}") from exc
+        video = config.get("video")
+        roles: list[str] = []
+        if isinstance(video, Mapping):
+            roles = [str(role) for role in video.keys()]
+        return cls(
+            config=dict(config),
+            state_spans=tuple(state_spans),
+            action_spans=tuple(action_spans),
+            state_width=state_width,
+            action_width=action_width,
+            video_roles=tuple(roles),
+        )
+
+    @property
+    def required_state_parts(self) -> list[str]:
+        return [name for name, _, _ in self.state_spans]
+
+
+class RemoteEmbodimentPolicy:
+    """``state vector -> action chunk`` over DreamAPI via ``dreamlabs-client``.
+
+    The flat observation vector matches the ``embodiment_config.state`` part order;
+    the returned action chunk is ``[H, joint_count]`` assembled from the model's
+    ``action`` parts.
+    """
+
+    def __init__(
+        self,
+        cfg: _settings.Settings,
+        ready: np.ndarray,
+        ready_center: np.ndarray,
+        *,
+        embodiment_config: Mapping[str, Any] | None = None,
+        observation_schema: Mapping[str, Any] | None = None,
+        action_schema: Mapping[str, Any] | None = None,
+        action_hz: float | None = None,
+        prompt: str = "",
+    ) -> None:
         self.cfg = cfg
-        self.ready = np.asarray(ready, dtype=np.float64).reshape(7)
+        self.ready = np.asarray(ready, dtype=np.float64).reshape(-1)
         self.ready_center = np.asarray(ready_center, dtype=np.float64).reshape(3)
+        self._fallback_config = dict(embodiment_config) if isinstance(embodiment_config, Mapping) else None
+        self._observation_schema = observation_schema
+        self._action_schema = action_schema
+        self._action_hz = float(action_hz) if action_hz else float(cfg.action_hz or 50.0)
+        self.prompt = str(prompt or "")
         self.stats = PolicyStats(_deadline_ms=cfg.deadline_ms)
+        self.spec: EmbodimentSpec | None = None
         self._client = None
         self._dream = None
-        self._frame_ts = None
+        self._frame_ts: float | None = None
         self._closed = False
 
     @property
     def dream_client(self):
-        """The underlying DreamClient once open (carries ``last_timing`` for Live View)."""
         return self._client
 
     @property
@@ -130,12 +196,43 @@ class RemoteBouncePolicy:
 
     @property
     def action_space(self) -> str:
-        # The bounce policy consumes normalized 7-DOF joint targets.
         return "joint"
+
+    @property
+    def action_hz(self) -> float:
+        return self._action_hz
+
+    @property
+    def embodiment_config(self) -> dict[str, Any] | None:
+        return self.spec.config if self.spec is not None else self._fallback_config
+
+    @property
+    def required_state_parts(self) -> list[str]:
+        if self.spec is not None:
+            return self.spec.required_state_parts
+        if self._fallback_config is not None:
+            try:
+                return list(EmbodimentSpec.from_config(self._fallback_config).required_state_parts)
+            except PolicyFatal:
+                return []
+        return []
 
     # -- lifecycle ---------------------------------------------------------
 
-    def open(self) -> "RemoteBouncePolicy":
+    def _legacy_config(self) -> dict[str, Any]:
+        if self._fallback_config is not None:
+            return self._fallback_config
+        return default_embodiment_config(
+            self._observation_schema, self._action_schema, int(self.ready.shape[0])
+        )
+
+    def _resolve_config(self, model: Any) -> dict[str, Any]:
+        found = getattr(model, "embodiment_config", None)
+        if isinstance(found, Mapping) and found:
+            return dict(found)
+        return self._legacy_config()
+
+    def open(self) -> "RemoteEmbodimentPolicy":
         if self._closed:
             raise PolicyFatal("policy is closed")
         if not self.cfg.api_key:
@@ -160,16 +257,30 @@ class RemoteBouncePolicy:
                 )
             if not matched.servable:
                 raise PolicyFatal(f"checkpoint {self.cfg.checkpoint!r} is not servable")
-            self._client.policy(
-                {
-                    "checkpoint": self.cfg.checkpoint,
-                    "action_hz": self.cfg.action_hz,
-                    "execution_horizon": self.cfg.execution_horizon,
-                    "timeout_ms": self.cfg.timeout_ms,
-                    "strict": self.cfg.strict,
-                    "_record": False,
-                }
-            )
+            config = self._resolve_config(matched)
+            spec = EmbodimentSpec.from_config(config)
+            self.spec = spec
+            joint_count = int(self.ready.shape[0])
+            if spec.action_width != joint_count:
+                # Allow a wider action vector containing the joints when declared by legacy schema
+                if not (
+                    isinstance(self._action_schema, Mapping)
+                    and spec.action_width > joint_count
+                ):
+                    raise PolicyFatal(
+                        f"embodiment_config action width {spec.action_width} does not match "
+                        f"joint_count {joint_count}"
+                    )
+            policy_config: dict[str, Any] = {
+                "checkpoint": self.cfg.checkpoint,
+                "embodiment": config,
+                "action_hz": self.cfg.action_hz,
+                "execution_horizon": self.cfg.execution_horizon,
+                "timeout_ms": self.cfg.timeout_ms,
+                "strict": self.cfg.strict,
+                "_record": False,
+            }
+            self._client.policy(policy_config)
         except PolicyFatal:
             self._drop_client()
             raise
@@ -199,40 +310,77 @@ class RemoteBouncePolicy:
         if self._closed:
             return
         self._closed = True
-        if self._client is not None:
-            try:
-                self._client.close()
-            finally:
-                self._client = None
+        self._drop_client()
 
-    def __enter__(self) -> "RemoteBouncePolicy":
+    def __enter__(self) -> "RemoteEmbodimentPolicy":
         return self.open()
 
     def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
 
-    # -- observation mapping -------------------------------------------------
+    # -- observation / action mapping ---------------------------------------
 
     def obs_to_parts(self, obs: np.ndarray) -> dict[str, list[float]]:
+        if self.spec is None:
+            raise PolicyFatal("policy is not open; call open() first")
         x = np.asarray(obs, dtype=np.float64).reshape(-1)
-        if x.shape != (OBS_DIM,):
-            raise PolicyFatal(f"observation must have {OBS_DIM} values, got {x.shape[0]}")
+        if x.shape != (self.spec.state_width,):
+            raise PolicyFatal(
+                f"observation must have {self.spec.state_width} values, got {x.shape[0]}"
+            )
         if not np.isfinite(x).all():
             raise PolicyFatal("observation contains non-finite values")
-        arm_q = x[0:7] + self.ready
-        arm_dq = x[7:14]
-        ball_pos = x[14:17] + self.ready_center
-        ball_vel = x[17:20]
-        last_action = x[20:27]
-        return {
-            "state.arm_q": arm_q.tolist(),
-            "state.arm_dq": arm_dq.tolist(),
-            "state.ball_pos": ball_pos.tolist(),
-            "state.ball_vel": ball_vel.tolist(),
-            "state.last_action": last_action.tolist(),
-        }
+        parts: dict[str, list[float]] = {}
+        for name, start, end in self.spec.state_spans:
+            parts[f"state.{name}"] = x[start:end].tolist()
+        if self.prompt:
+            parts["prompt"] = self.prompt
+        return parts
 
-    # -- inference -----------------------------------------------------------
+    def _frames(self) -> dict[str, str]:
+        spec = self.spec
+        if spec is None or not spec.video_roles:
+            return {self.cfg.dummy_frame_key: self.cfg.dummy_frame_b64 or _PLACEHOLDER_FRAME_B64}
+        frame = self.cfg.dummy_frame_b64 or _PLACEHOLDER_FRAME_B64
+        return {f"video.{role}": frame for role in spec.video_roles}
+
+    def _parse_action(self, reply: dict[str, Any]) -> np.ndarray:
+        spec = self.spec
+        if spec is None:
+            raise PolicyFatal("policy is not open; call open() first")
+        per_key = reply.get("per_key") if isinstance(reply, Mapping) else None
+        if not isinstance(per_key, Mapping):
+            per_key = {}
+        columns: list[np.ndarray] = []
+        rows_count: int | None = None
+        for name, _, _ in spec.action_spans:
+            value = per_key.get(f"action.{name}")
+            if value is None:
+                value = reply.get(f"action.{name}") if isinstance(reply, Mapping) else None
+            if value is None:
+                raise PolicyFatal(f"platform reply has no action part action.{name}")
+            arr = np.asarray(value, dtype=np.float64)
+            if arr.ndim == 1:
+                arr = arr.reshape(1, -1)
+            if arr.ndim != 2 or arr.shape[0] < 1 or not np.isfinite(arr).all():
+                raise PolicyFatal(f"action.{name} has invalid shape {arr.shape}")
+            if rows_count is None:
+                rows_count = arr.shape[0]
+            elif arr.shape[0] != rows_count:
+                raise PolicyFatal(
+                    f"action parts disagree on horizon: action.{name} has {arr.shape[0]} rows, "
+                    f"expected {rows_count}"
+                )
+            columns.append(arr)
+        combined = np.concatenate(columns, axis=1)
+        joint_count = int(self.ready.shape[0])
+        if combined.shape[1] != joint_count:
+            if combined.shape[1] < joint_count:
+                raise PolicyFatal(
+                    f"action width {combined.shape[1]} is smaller than joint_count {joint_count}"
+                )
+            combined = combined[:, :joint_count]
+        return combined.astype(np.float32)
 
     def __call__(self, obs: np.ndarray) -> np.ndarray:
         if self._client is None:
@@ -243,254 +391,15 @@ class RemoteBouncePolicy:
             ts = self._frame_ts
         self._frame_ts = ts
         try:
-            self._client.set_observation(
-                {self.cfg.dummy_frame_key: self.cfg.dummy_frame_b64},
-                observation,
-                timestamp=ts,
-            )
+            self._client.set_observation(self._frames(), observation, timestamp=ts)
         except self._dream.DreamError as exc:
             self.stats.failures += 1
             self.stats.last_error = f"{type(exc).__name__}: {exc}"
             raise PolicyFatal(f"set_observation failed: {type(exc).__name__}: {exc}") from exc
-
         t0 = time.perf_counter()
-        action = self._get_action_with_retry()
-        rtt_ms = (time.perf_counter() - t0) * 1000.0
-        self.stats.record_rtt(rtt_ms)
-        return self._parse_action(action)
-
-    def _get_action_with_retry(self) -> dict:
-        dream = self._dream
-        attempts = max(0, int(self.cfg.retries)) + 1
-        last_exc: Exception | None = None
-        for attempt in range(attempts):
-            try:
-                return self._client.get_action()
-            except dream.DreamSessionExpired as exc:
-                self.stats.session_expired += 1
-                self.stats.last_error = f"DreamSessionExpired: {exc}"
-                last_exc = exc
-                if attempt + 1 < attempts:
-                    self.stats.retries += 1
-                    continue
-            except (dream.DreamTimeout, dream.DreamProtocolError) as exc:
-                self.stats.last_error = f"{type(exc).__name__}: {exc}"
-                last_exc = exc
-                if attempt + 1 < attempts:
-                    self.stats.retries += 1
-                    time.sleep(self.cfg.retry_backoff_s)
-                    continue
-            except (dream.DreamAuthError, dream.DreamBadRequest, dream.DreamConfigError,
-                    dream.DreamObservationError, dream.DreamActionError) as exc:
-                # Must precede DreamServerError: DreamAuthError and DreamBadRequest subclass it.
-                self.stats.failures += 1
-                self.stats.last_error = f"{type(exc).__name__}: {exc}"
-                raise PolicyFatal(f"{type(exc).__name__}: {exc}") from exc
-            except dream.DreamServerError as exc:
-                self.stats.last_error = f"{type(exc).__name__}: {exc}"
-                last_exc = exc
-                retryable = bool(getattr(exc, "retryable", False))
-                if retryable and attempt + 1 < attempts:
-                    self.stats.retries += 1
-                    wait = getattr(exc, "retry_after_s", None)
-                    time.sleep(max(self.cfg.retry_backoff_s, float(wait or 0.0)))
-                    continue
-                if retryable:
-                    break
-                self.stats.failures += 1
-                raise PolicyFatal(f"{type(exc).__name__}: {exc}") from exc
-            except dream.DreamError as exc:
-                self.stats.failures += 1
-                self.stats.last_error = f"{type(exc).__name__}: {exc}"
-                raise PolicyFatal(f"{type(exc).__name__}: {exc}") from exc
-        self.stats.failures += 1
-        raise PolicyUnavailable(f"get_action failed after {attempts} attempts: {last_exc}") from last_exc
-
-    def _parse_action(self, action: dict) -> np.ndarray:
-        per_key = action.get("per_key") if isinstance(action, dict) else None
-        if not isinstance(per_key, dict) or ACTION_KEY not in per_key:
-            self.stats.failures += 1
-            keys = sorted(per_key) if isinstance(per_key, dict) else None
-            self.stats.last_error = f"reply has no {ACTION_KEY} (keys={keys})"
-            raise PolicyFatal(f"platform reply has no {ACTION_KEY}: keys={keys}")
-        rows = np.asarray(per_key[ACTION_KEY], dtype=np.float64)
-        if rows.ndim != 2 or rows.shape[0] < 1 or rows.shape[1] != ACTION_DIM:
-            self.stats.failures += 1
-            self.stats.last_error = f"{ACTION_KEY} has shape {rows.shape}, expected [H, {ACTION_DIM}]"
-            raise PolicyFatal(f"{ACTION_KEY} has shape {rows.shape}, expected [H, {ACTION_DIM}]")
-        row = rows[0]
-        if not np.isfinite(row).all():
-            self.stats.failures += 1
-            self.stats.last_error = f"{ACTION_KEY} contains non-finite values"
-            raise PolicyFatal(f"{ACTION_KEY} contains non-finite values")
-        return row.astype(np.float32)
-
-
-class RemoteActionPolicy:
-    """Generic joint policy over DreamAPI ``/v1/get_action`` returning action chunks.
-
-    Unlike ``RemoteBouncePolicy`` (which hard-codes the 27-dim bounce observation and
-    returns one row), this adapter returns the full ``[H, D]`` chunk so the control
-    loop can play it at ``action_hz``.  Observation names follow the station's generic
-    schema parts: ``state.arm_q``, ``state.arm_dq``, ``state.last_action``,
-    ``state.ball_pos`` and ``state.ball_vel``.
-    """
-
-    def __init__(
-        self,
-        cfg: _settings.Settings,
-        ready: np.ndarray,
-        ready_center: np.ndarray,
-        *,
-        action_key: str = "action.joint",
-        parts: list[str] | None = None,
-        centered: bool = False,
-        action_hz: float | None = None,
-    ):
-        self.cfg = cfg
-        self.ready = np.asarray(ready, dtype=np.float64).reshape(-1)
-        self.ready_center = np.asarray(ready_center, dtype=np.float64).reshape(3)
-        self.parts = list(parts or ["joint_pos", "joint_vel", "last_action"])
-        self.centered = bool(centered)
-        self.default_action_key = action_key
-        self._action_hz = float(action_hz) if action_hz else 20.0
-        self.stats = PolicyStats(_deadline_ms=cfg.deadline_ms)
-        self._client = None
-        self._dream = None
-        self._closed = False
-
-    @property
-    def dream_client(self):
-        return self._client
-
-    @property
-    def checkpoint(self) -> str:
-        return self.cfg.checkpoint
-
-    @property
-    def action_hz(self) -> float:
-        return self._action_hz
-
-    @property
-    def action_space(self) -> str:
-        return "joint"
-
-    def open(self) -> "RemoteActionPolicy":
-        if self._closed:
-            raise PolicyFatal("policy is closed")
-        if not self.cfg.api_key:
-            raise PolicyFatal("DREAM_API_KEY is not set")
-        _settings.ensure_dream_importable()
-        self.cfg.apply_environment()
-        try:
-            import dream  # noqa: E402
-
-            self._dream = dream
-            self._client = dream.DreamClient(api_key=self.cfg.api_key)
-        except Exception as exc:  # noqa: BLE001
-            self._drop_client()
-            raise PolicyFatal(f"dream client init failed: {type(exc).__name__}: {exc}") from exc
-        try:
-            models = self._client.get_models()
-            matched = next((m for m in models if m.id == self.cfg.checkpoint), None)
-            if matched is None:
-                raise PolicyFatal(
-                    f"checkpoint {self.cfg.checkpoint!r} is not in /v1/models: {[m.id for m in models]}"
-                )
-            if not matched.servable:
-                raise PolicyFatal(f"checkpoint {self.cfg.checkpoint!r} is not servable")
-            self._client.policy(
-                {
-                    "checkpoint": self.cfg.checkpoint,
-                    "action_hz": self.cfg.action_hz,
-                    "execution_horizon": self.cfg.execution_horizon,
-                    "timeout_ms": self.cfg.timeout_ms,
-                    "strict": self.cfg.strict,
-                    "_record": False,
-                }
-            )
-        except PolicyFatal:
-            self._drop_client()
-            raise
-        except Exception as exc:  # noqa: BLE001
-            self._drop_client()
-            raise PolicyFatal(
-                f"policy open failed for checkpoint {self.cfg.checkpoint!r}: "
-                f"{type(exc).__name__}: {exc}"
-            ) from exc
-        return self
-
-    def _drop_client(self) -> None:
-        client = self._client
-        self._client = None
-        if client is not None:
-            try:
-                client.close()
-            except Exception:  # noqa: BLE001
-                pass
-
-    def reset_episode(self) -> None:
-        if self._client is not None:
-            self._client.reset_episode()
-
-    def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        self._drop_client()
-
-    def obs_to_parts(self, obs: np.ndarray) -> dict[str, list[float]]:
-        x = np.asarray(obs, dtype=np.float64).reshape(-1)
-        if not np.isfinite(x).all():
-            raise PolicyFatal("observation contains non-finite values")
-        n = self.ready.shape[0]
-        cursor = 0
-        parts: dict[str, list[float]] = {}
-        for name in self.parts:
-            if name == "joint_pos":
-                segment = x[cursor : cursor + n] + (self.ready if self.centered else 0.0)
-                cursor += n
-                parts["state.arm_q"] = segment.tolist()
-            elif name == "joint_vel":
-                parts["state.arm_dq"] = x[cursor : cursor + n].tolist()
-                cursor += n
-            elif name == "last_action":
-                parts["state.last_action"] = x[cursor : cursor + n].tolist()
-                cursor += n
-            elif name == "ball_pos":
-                parts["state.ball_pos"] = (x[cursor : cursor + 3] + self.ready_center).tolist()
-                cursor += 3
-            elif name == "ball_vel":
-                parts["state.ball_vel"] = x[cursor : cursor + 3].tolist()
-                cursor += 3
-            else:
-                raise PolicyFatal(f"unsupported observation part {name!r}")
-        return parts
-
-    def __call__(self, obs: np.ndarray) -> np.ndarray:
-        if self._client is None:
-            raise PolicyFatal("policy is not open; call open() first")
-        ts = time.monotonic()
-        try:
-            self._client.set_observation(
-                {self.cfg.dummy_frame_key: self.cfg.dummy_frame_b64},
-                self.obs_to_parts(obs),
-                timestamp=ts,
-            )
-        except self._dream.DreamError as exc:
-            self.stats.failures += 1
-            raise PolicyFatal(f"set_observation failed: {type(exc).__name__}: {exc}") from exc
-        t0 = time.perf_counter()
-        action = self._get_action_with_retry()
+        reply = self._get_action_with_retry()
         self.stats.record_rtt((time.perf_counter() - t0) * 1000.0)
-        per_key = action.get("per_key") if isinstance(action, dict) else None
-        if not isinstance(per_key, dict) or not per_key:
-            raise PolicyFatal("platform reply has no action rows")
-        key = self.default_action_key if self.default_action_key in per_key else next(iter(per_key))
-        rows = np.asarray(per_key[key], dtype=np.float64)
-        if rows.ndim != 2 or rows.shape[0] < 1 or not np.isfinite(rows).all():
-            raise PolicyFatal(f"{key} has invalid shape {rows.shape}")
-        return rows.astype(np.float32)
+        return self._parse_action(reply)
 
     def _get_action_with_retry(self) -> dict:
         dream = self._dream
@@ -521,13 +430,10 @@ class RemoteActionPolicy:
 
 
 __all__ = [
-    "ACTION_DIM",
-    "ACTION_KEY",
-    "OBS_DIM",
+    "EmbodimentSpec",
     "PolicyError",
     "PolicyFatal",
     "PolicyStats",
     "PolicyUnavailable",
-    "RemoteActionPolicy",
-    "RemoteBouncePolicy",
+    "RemoteEmbodimentPolicy",
 ]

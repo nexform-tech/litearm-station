@@ -1,14 +1,15 @@
-"""Driver registry, built-in drivers, and entry-point plugin loading (B13).
+"""Driver registry, built-in ``fake`` driver, and entry-point plugin loading (B13).
 
-Built-in plugins: ``fake``, ``litearm`` (``driver.config.mode: real|mujoco``)
-and the ``mujoco`` alias.  Legacy ``station.yaml`` files without
-``driver.plugin`` keep their old meaning (``driver.mode=fake`` -> ``fake``,
-``real``/``mujoco`` -> ``litearm``).
+Only ``fake`` (no hardware, tests/setup) is built in.  Vendor drivers are separate
+packages installed on demand that register an entry point in the
+``litearm_station.drivers`` group, e.g. ``litearm-driver-litearm`` (``litearm`` /
+``mujoco``) or ``litearm-driver-so101`` (``so101``).  Legacy ``station.yaml`` files
+without ``driver.plugin`` keep their old meaning (``driver.mode=fake`` -> ``fake``,
+``real``/``mujoco`` -> plugin ``litearm``).
 
-External driver packages register an entry point in the
-``litearm_station.drivers`` group whose value is a factory callable
-``factory(ctx: DriverContext) -> RobotDriver`` (a ``RobotDriver`` subclass is
-also accepted and instantiated with the plugin options).
+An entry point's value is a factory callable ``factory(ctx: DriverContext) ->
+RobotDriver`` (a ``RobotDriver`` subclass is also accepted and instantiated with the
+plugin options).
 """
 
 from __future__ import annotations
@@ -22,7 +23,6 @@ import numpy as np
 from ..config import BUILTIN_DRIVER_PLUGINS, resolve_driver_plugin
 from .base import ArmDriver, DriverContext, DriverError, DriverPluginError, RobotDriver
 from .fake import FakeArmDriver
-from .so101 import So101SimDriver, create_so101_driver
 
 __all__ = [
     "ArmDriver",
@@ -32,7 +32,6 @@ __all__ = [
     "DriverPluginError",
     "ENTRY_POINT_GROUP",
     "FakeArmDriver",
-    "So101SimDriver",
     "RobotDriver",
     "create_driver",
     "discover_driver_plugins",
@@ -41,6 +40,7 @@ __all__ = [
 ]
 
 ENTRY_POINT_GROUP = "litearm_station.drivers"
+POLICY_ENTRY_POINT_GROUP = "litearm_station.policies"
 
 _FAKE_OPTION_KEYS = {
     "max_joint_speed",
@@ -49,21 +49,6 @@ _FAKE_OPTION_KEYS = {
     "control_dt",
     "ball_pos",
     "ball_vel",
-    "embodiment",
-}
-
-_LITEARM_OPTION_KEYS = {
-    "mode",
-    "port",
-    "home",
-    "max_joint_speed",
-    "kp_scale",
-    "kd_scale",
-    "require_grip",
-    "set_paddle_payload",
-    "project_dir",
-    "read_only",
-    "realtime",
     "embodiment",
 }
 
@@ -84,40 +69,8 @@ def _create_fake(ctx: DriverContext) -> RobotDriver:
     return FakeArmDriver(**options)  # type: ignore[arg-type]
 
 
-def _create_litearm(ctx: DriverContext) -> RobotDriver:
-    from .litearm import LitearmArmDriver
-
-    options = dict(ctx.options)
-    options.setdefault("max_joint_speed", ctx.max_joint_speed)
-    options["read_only"] = ctx.read_only
-    _reject_unknown_options(ctx.plugin, options, _LITEARM_OPTION_KEYS)
-    return LitearmArmDriver(**options)  # type: ignore[arg-type]
-
-
-def _create_mujoco(ctx: DriverContext) -> RobotDriver:
-    options = dict(ctx.options)
-    options.setdefault("mode", "mujoco")
-    return _create_litearm(
-        DriverContext(
-            plugin=ctx.plugin,
-            options=options,
-            read_only=ctx.read_only,
-            cfg=ctx.cfg,
-            home=ctx.home,
-            max_joint_speed=ctx.max_joint_speed,
-        )
-    )
-
-
-def _create_so101(ctx: DriverContext) -> RobotDriver:
-    return create_so101_driver(ctx)
-
-
 _BUILTIN_FACTORIES: dict[str, Callable[[DriverContext], RobotDriver]] = {
     "fake": _create_fake,
-    "litearm": _create_litearm,
-    "mujoco": _create_mujoco,
-    "so101": _create_so101,
 }
 
 
@@ -152,8 +105,13 @@ def load_driver_plugin_factory(
             break
     if entry_point is None:
         available = ", ".join(sorted(discover_driver_plugins(group)))
+        hint = {
+            "litearm": " (install the LiteArm driver plugin: pip install litearm-driver-litearm)",
+            "mujoco": " (install the LiteArm driver plugin: pip install litearm-driver-litearm)",
+            "so101": " (install the SO-101 driver plugin: pip install litearm-driver-so101)",
+        }.get(name, "")
         raise DriverPluginError(
-            f"unknown driver plugin {name!r}; available plugins: {available or 'none'}"
+            f"unknown driver plugin {name!r}{hint}; available plugins: {available or 'none'}"
         )
     try:
         loaded = entry_point.load()
@@ -189,33 +147,31 @@ def _class_factory(name: str, cls: type[RobotDriver]) -> Callable[[DriverContext
     return factory
 
 
-def _legacy_options(cfg: Any, plugin: str) -> dict[str, Any]:
-    if plugin == "fake":
-        return {
-            "max_joint_speed": cfg.station.max_speed,
-            "embodiment": cfg.robot.embodiment,
-        }
-    _, arm = cfg.primary_arm()
-    mode = "mujoco" if plugin == "mujoco" else cfg.driver.mode
-    return {
-        "mode": mode,
-        "port": arm.port or None,
-        "home": list(arm.home),
-        "max_joint_speed": cfg.station.max_speed,
-        "kp_scale": arm.kp_scale,
-        "kd_scale": arm.kd_scale,
-        "require_grip": arm.require_grip,
-        "set_paddle_payload": arm.set_paddle_payload,
-        "project_dir": cfg.driver.project_dir or None,
-        "realtime": cfg.driver.realtime,
-        "embodiment": cfg.robot.embodiment,
-    }
+def load_policy_plugin_factory(name: str) -> Callable[[Any, str | None], Any]:
+    """Loads a policy backend factory from the ``litearm_station.policies`` group."""
+    for ep in driver_entry_points(POLICY_ENTRY_POINT_GROUP):
+        if getattr(ep, "name", None) != name:
+            continue
+        try:
+            loaded = ep.load()
+        except Exception as exc:  # noqa: BLE001
+            raise DriverPluginError(f"policy plugin {name!r} failed to load: {exc}") from exc
+        if not callable(loaded):
+            raise DriverPluginError(f"policy plugin {name!r} entry point is not callable")
+        return loaded
+    raise DriverPluginError(
+        f"no policy plugin {name!r} is installed (e.g. install litearm-driver-litearm for "
+        "policy.backend: local)"
+    )
 
 
 def _driver_options(cfg: Any, plugin: str) -> dict[str, Any]:
     config = dict(cfg.driver.config or {})
-    if plugin in ("fake", "litearm", "mujoco"):
-        options = _legacy_options(cfg, plugin)
+    if plugin == "fake":
+        options = {
+            "max_joint_speed": cfg.station.max_speed,
+            "embodiment": cfg.robot.embodiment,
+        }
         options.update(config)
         return options
     return config
@@ -224,9 +180,9 @@ def _driver_options(cfg: Any, plugin: str) -> dict[str, Any]:
 def create_driver(cfg, *, read_only: bool = False, plugin: str | None = None) -> RobotDriver:
     """Create the driver selected by ``cfg.driver.plugin`` or legacy ``mode``.
 
-    ``plugin`` overrides the configured plugin name.  Built-in plugins are
-    ``fake``, ``litearm`` and ``mujoco``; any other name is resolved from the
-    ``litearm_station.drivers`` entry point group.
+    ``plugin`` overrides the configured plugin name.  The only built-in plugin is
+    ``fake``; vendor plugins (``litearm``, ``mujoco``, ``so101``, ...) are resolved
+    from the ``litearm_station.drivers`` entry point group.
     """
     name = (plugin or "").strip() or resolve_driver_plugin(cfg.driver)
     if name in _BUILTIN_FACTORIES:

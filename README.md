@@ -1,18 +1,26 @@
 # litearm-station（LiteArm 客户端上位机）
 
-`litearm` 命令行工具：配置向导、设备注册、在线心跳、单控制者租约、`robot run/up/down`，
-推理继续复用 `dreamlabs-client` → `inference/` 兼容链路。
+`litearm` 命令行工具：配置向导、设备注册、在线心跳、单控制者租约、`robot run/up/down/log/report`，
+推理走官方 `dreamlabs-client` → `inference/` 兼容链路。客户端职责边界与 DreamLabs 一致：
+核心不认识具体机械臂和任务；硬件走驱动插件包，任务/模型契约走模型记录里的
+`embodiment_config`（`state`/`action` part 区间 + `video` 角色）与 `prompt`。
+CLI 的命令与交互参照 DreamLabs CLI（<https://docs.dreamlabs.ai/>）。
 
 ## 安装
 
 ```bash
 cd litearm-station
 python3 -m pip install -e .
+# 驱动插件按需安装（不在核心包里）：
+python3 -m pip install -e packages/litearm-driver-litearm   # LiteArm 真机/MuJoCo 驱动 + 观测来源
+python3 -m pip install -e packages/litearm-driver-so101     # SO-101 驱动
 ```
 
-依赖：`numpy`、`PyYAML`（平台 HTTP 客户端只用标准库）。Live View 另需 `av`（PyAV，自带
+核心依赖只有 `numpy`、`PyYAML`（平台 HTTP 客户端只用标准库）。Live View 另需 `av`（PyAV，自带
 libvpx）、`websockets` 与 `opencv`（`pip install -e ".[live]"`）；`dream` 客户端未安装时可通过
 `LITEARM_DREAM_CLIENT_PATH` 指向包含 `dream` 的 site-packages（或 `pip install dreamlabs-client`）。
+未安装对应驱动插件时 `litearm` 会报错并提示安装命令；旧的 `driver.mode: real|mujoco` 仍映射到
+`litearm` 插件（`config: {mode: real|mujoco}` 覆盖）。
 
 ## 文件
 
@@ -47,6 +55,10 @@ litearm robot up --driver-mode mujoco --live   # 仿真 + Live View
 
 # 6. 平滑停机（SIGTERM → Stop/Home → 释放租约 → OFFLINE）
 litearm robot down
+
+# 7. 日志与本地检查（对齐 dreamcli robot log / report 的 PASS/PROBLEM 输出）
+litearm robot log -n 40
+litearm robot report [TRACE]     # 也可用 litearm doctor 检查平台/凭据/策略端点
 ```
 
 `robot up` 行为：
@@ -63,7 +75,10 @@ litearm robot down
 `robot up`（以及本地 GUI daemon）在 `live.enabled: true` 时通过 `dream.LiveViewClient` 连到
 推理中继 `/live/robot`，把相机画面（VP8）、状态、关节角和模型 RTT 推到平台 `/live`；网页上的
 Start / Stop / Home / Reset / 任务文本会经中继回到 `StationService.command()`，与本地命令同一入口。
-控制环（`StationController` + `RemoteBouncePolicy`）不感知 Live View，bridge 失败只记日志不阻塞控制环。
+控制环（`StationController` + `RemoteEmbodimentPolicy`）不感知 Live View，bridge 失败只记日志不阻塞控制环。
+策略按模型记录里的 `embodiment_config` 组装观测并解析动作；模型不提供时回退到 `station.yaml` 的
+`policy.embodiment_config`（旧的 `observation_schema`/`action_schema` 仍兼容解析）。启动前会检查
+当前驱动/观测插件能否提供模型需要的全部 `state` part，缺失时拒绝 Start 并保持安全态。
 
 ```bash
 # 仿真：MuJoCo 实时节拍 + 离屏相机 + Live View

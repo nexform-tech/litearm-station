@@ -1,0 +1,2 @@
+[litearm_station.drivers]
+so101 = litearm_driver_so101:create

@@ -36,7 +36,7 @@ CREDENTIAL_KEYS = (
 VALID_SAFE_STOP = ("home", "hold", "off")
 VALID_POLICY_BACKENDS = ("platform", "local")
 VALID_DRIVER_MODES = ("real", "mujoco", "fake")
-BUILTIN_DRIVER_PLUGINS = ("fake", "litearm", "mujoco", "so101")
+BUILTIN_DRIVER_PLUGINS = ("fake",)
 VALID_CAMERA_TYPES = ("", "v4l2", "fake", "mujoco")
 
 
@@ -256,6 +256,9 @@ class PolicyConfig:
     # describes the observation vector parts; ``action_schema`` declares action part widths.
     observation_schema: dict[str, Any] | None = None
     action_schema: dict[str, Any] | None = None
+    # DreamLabs-style body contract (state/action spans, video roles).  Used when the
+    # model record from /v1/models carries no embodiment_config.
+    embodiment_config: dict[str, Any] | None = None
     # Action-chunk starvation policy: hold -> decelerate -> safe stop after the chunk ends.
     chunk_hold_s: float = 0.2
     chunk_decelerate_s: float = 0.5
@@ -290,8 +293,9 @@ class DriverConfig:
     project_dir: str = ""
     # MuJoCo: pace simulation to wall-clock time (needed for Live View).
     realtime: bool = False
-    # Driver plugin name: a built-in (fake/litearm/mujoco) or an installed
-    # ``litearm_station.drivers`` entry point.  Empty keeps legacy mode selection.
+    # Driver plugin name: built-in ``fake`` or an installed ``litearm_station.drivers``
+    # entry point (e.g. ``litearm`` from litearm-driver-litearm).  Empty keeps legacy
+    # mode selection (fake -> fake, real/mujoco -> litearm plugin).
     plugin: str = ""
     # Plugin-specific options; built-in drivers merge them over legacy fields.
     config: dict[str, Any] = field(default_factory=dict)
@@ -418,7 +422,7 @@ def validate_station_config(cfg: StationConfig) -> None:
         )
     if not 0 < cfg.policy.action_hz <= 500:
         raise ConfigError("policy.action_hz must be in (0, 500]")
-    for schema_name in ("observation_schema", "action_schema"):
+    for schema_name in ("observation_schema", "action_schema", "embodiment_config"):
         value = getattr(cfg.policy, schema_name)
         if value is not None and not isinstance(value, Mapping):
             raise ConfigError(f"policy.{schema_name} must be a mapping or null")

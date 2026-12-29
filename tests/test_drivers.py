@@ -31,7 +31,7 @@ from litearm_station.drivers import (
     create_driver,
     discover_driver_plugins,
 )
-from litearm_station.drivers.litearm import LitearmArmDriver
+from litearm_driver_litearm import LitearmArmDriver
 from litearm_station.embodiment import (
     EmbodimentDescription,
     GripperSpec,
@@ -419,7 +419,6 @@ class PluginLoadingTest(unittest.TestCase):
         message = str(ctx.exception)
         self.assertIn("does-not-exist", message)
         self.assertIn("fake", message)
-        self.assertIn("litearm", message)
 
     def test_missing_dependency_on_entry_point_load(self) -> None:
         ep = _FakeEntryPoint("vendor-sdk", error=ImportError("No module named 'vendor_sdk'"))

@@ -1,5 +1,6 @@
 # MuJoCo 仿真 + Live View 示例配置（复制到 ~/.litearm/station.yaml 后按需修改；
 # 不要提交含真实 API Key 的文件，API Key 只放 ~/.litearm/credentials）。
+# 需要先安装驱动插件：pip install -e packages/litearm-driver-litearm
 version: 1
 platform:
   api_url: http://localhost:3000

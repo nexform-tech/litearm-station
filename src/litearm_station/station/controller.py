@@ -11,7 +11,7 @@ from __future__ import annotations
 import enum
 import time
 from dataclasses import dataclass
-from typing import Callable
+from typing import Any, Callable
 
 import numpy as np
 
@@ -24,7 +24,7 @@ from .safety import (
     clamp_target,
     slew_limit,
 )
-from .tasks import BounceTask, Task, map_action_row, normalize_action_schema
+from .tasks import EmbodimentTask, Task, make_task, map_action_row, normalize_action_schema, parse_state_spans
 
 OBS_DIM = 27
 ACTION_DIM = 7
@@ -107,7 +107,9 @@ class StationController:
         self.dt = 1.0 / float(cfg.control_hz)
         self.joint_count = int(self.ready.shape[0])
         self.action_dim = self.joint_count
-        self.task = task or BounceTask(self.joint_count)
+        self.task = task or make_task(
+            None, joint_count=self.joint_count, ready=self.ready, ready_center=self.ready_center
+        )
         if self.task.action_dim != self.joint_count:
             raise SafetyError(
                 f"task action_dim {self.task.action_dim} != joint_count {self.joint_count}"
@@ -150,8 +152,22 @@ class StationController:
 
     # -- lifecycle -----------------------------------------------------------------
 
+    def _adopt_policy_task(self, policy: Any) -> None:
+        """Uses the model's ``embodiment_config`` state parts for observation assembly."""
+        config = getattr(policy, "embodiment_config", None)
+        if not isinstance(config, dict):
+            return
+        spans = parse_state_spans(config)
+        if not spans:
+            return
+        task = EmbodimentTask(self.joint_count, spans)
+        if task.action_dim != self.joint_count:
+            return
+        self.task = task
+
     def set_policy(self, policy: Callable[[np.ndarray], np.ndarray]) -> None:
         self.policy = policy
+        self._adopt_policy_task(policy)
 
     def start(self) -> None:
         if self.dry_run:
@@ -242,6 +258,7 @@ class StationController:
             raise SafetyError(self.reason)
         if policy is not None:
             self.policy = policy
+            self._adopt_policy_task(policy)
         if self.policy is None or not callable(self.policy):
             self._fail_switch_state("no policy configured")
             raise SafetyError(self.reason)
@@ -295,6 +312,7 @@ class StationController:
         dq: np.ndarray,
         ball_pos: np.ndarray | None,
         ball_vel: np.ndarray | None,
+        observations: dict | None = None,
     ) -> np.ndarray | None:
         return self.task.build_obs(
             q=q,
@@ -304,6 +322,7 @@ class StationController:
             last_raw=self.ema.last_raw,
             ball_pos=ball_pos,
             ball_vel=ball_vel,
+            observations=observations,
         )
 
     def _map_policy_action(self, raw: np.ndarray, obs: np.ndarray | None) -> np.ndarray:
@@ -377,6 +396,7 @@ class StationController:
         *,
         ball_pos: np.ndarray | None = None,
         ball_vel: np.ndarray | None = None,
+        observations: dict | None = None,
         now: float | None = None,
     ) -> StepResult:
         now = self.clock() if now is None else float(now)
@@ -400,7 +420,7 @@ class StationController:
             self.last_command = now
             return StepResult(state=self.state.value, target=self.target.copy(), reason=self.reason)
 
-        obs = self.build_obs(q, dq, ball_pos, ball_vel)
+        obs = self.build_obs(q, dq, ball_pos, ball_vel, observations)
         if obs is None and not self.chunk_player.active():
             # No valid ball measurement: hold ready, do not advance the policy.
             self.driver.command(self.ready)

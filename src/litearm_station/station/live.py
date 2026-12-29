@@ -424,7 +424,7 @@ class LiveViewBridge:
     def _matches_current_model(self, selection: LiveModelSelection) -> bool:
         """Whether the fixed station policy can truthfully run this selection as-is.
 
-        The bounce policy consumes 7 joint targets, so ``joint`` (or an unspecified space)
+        The joint policy consumes joint targets, so ``joint`` (or an unspecified space)
         on the configured checkpoint is already what the station runs.
         """
         return selection.checkpoint == (self.model or None) and selection.action_space in (

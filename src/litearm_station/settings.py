@@ -142,7 +142,7 @@ class Settings:
     action_hz: float = 50.0
     execution_horizon: int = 1
     timeout_ms: int = 2000
-    strict: bool = False
+    strict: bool = True
     retries: int = 2
     retry_backoff_s: float = 0.01
     deadline_ms: float = 20.0

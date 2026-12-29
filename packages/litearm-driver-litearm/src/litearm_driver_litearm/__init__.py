@@ -15,8 +15,8 @@ from pathlib import Path
 
 import numpy as np
 
-from ..embodiment import EmbodimentDescription, resolve_embodiment
-from .base import ArmDriver, DriverError
+from litearm_station.embodiment import EmbodimentDescription, resolve_embodiment
+from litearm_station.drivers.base import ArmDriver, DriverContext, DriverError, DriverPluginError, RobotDriver
 
 
 def find_project_dir(configured: str | Path | None = None) -> Path:
@@ -76,6 +76,9 @@ class LitearmArmDriver(ArmDriver):
         read_only: bool = False,
         realtime: bool = False,
         embodiment: str = "litearm-pingpong",
+        ready_center: list[float] | None = None,
+        drop_height_m: float = 0.25,
+        drop_velocity: list[float] | None = None,
     ) -> None:
         if mode not in ("real", "mujoco"):
             raise DriverError(f"unsupported litearm driver mode: {mode!r}")
@@ -99,6 +102,9 @@ class LitearmArmDriver(ArmDriver):
         self._opened = False
         self._started_at = time.monotonic()
         self._lock = threading.RLock()
+        self.ready_center = np.asarray(ready_center if ready_center is not None else [0.44, 0.0, 0.36], dtype=float)
+        self.drop_height_m = float(drop_height_m)
+        self.drop_velocity = None if drop_velocity is None else np.asarray(drop_velocity, dtype=float)
 
     def describe(self) -> EmbodimentDescription:
         return resolve_embodiment(
@@ -237,20 +243,35 @@ class LitearmArmDriver(ArmDriver):
             return None
         return getattr(self._driver, "fault_reason", None)
 
-    def ball_state(self):
-        with self._lock:
-            if self._driver is not None and hasattr(self._driver, "ball_state"):
-                return self._driver.ball_state()
-            return None
+    def observation_parts(self) -> set[str]:
+        if self.mode != "mujoco":
+            return set()
+        return {"ball_pos", "ball_vel"}
 
-    def reset_ball(self, pos: np.ndarray, vel: np.ndarray | None = None) -> bool:
+    def observe_parts(self, parts) -> dict[str, np.ndarray | None]:
+        result: dict[str, np.ndarray | None] = {}
+        with self._lock:
+            raw = None
+            if self._driver is not None and hasattr(self._driver, "ball_state"):
+                raw = self._driver.ball_state()
+        for name in parts:
+            if name in ("ball_pos", "ball_vel"):
+                value = raw[0] if raw is not None and name == "ball_pos" else (
+                    raw[1] if raw is not None and name == "ball_vel" else None
+                )
+                result[name] = None if value is None else np.asarray(value, dtype=float).copy()
+        return result
+
+    def reset_episode(self) -> bool:
+        """Simulation-only: places the tracked object above the paddle for a new episode."""
         if self.mode != "mujoco" or self.read_only:
             return False
         with self._lock:
             reset = getattr(self._driver, "reset_ball", None)
             if reset is None or not getattr(self._driver, "with_ball", False):
                 return False
-            reset(np.asarray(pos, dtype=float), None if vel is None else np.asarray(vel, dtype=float))
+            pos = self.ready_center + np.array([0.0, 0.0, self.drop_height_m])
+            reset(pos, None if self.drop_velocity is None else self.drop_velocity.copy())
             return True
 
     def mujoco_scene_snapshot(self):
@@ -262,3 +283,75 @@ class LitearmArmDriver(ArmDriver):
             if data is None or model is None:
                 return None
             return model, data.qpos.copy(), data.qvel.copy(), float(data.time)
+
+
+def _legacy_options(ctx: DriverContext) -> dict:
+    cfg = ctx.cfg
+    if cfg is None:
+        return {}
+    _, arm = cfg.primary_arm()
+    return {
+        "mode": cfg.driver.mode,
+        "port": arm.port or None,
+        "home": list(arm.home),
+        "max_joint_speed": cfg.station.max_speed,
+        "kp_scale": arm.kp_scale,
+        "kd_scale": arm.kd_scale,
+        "require_grip": arm.require_grip,
+        "set_paddle_payload": arm.set_paddle_payload,
+        "project_dir": cfg.driver.project_dir or None,
+        "realtime": cfg.driver.realtime,
+        "embodiment": cfg.robot.embodiment,
+        "ready_center": list(cfg.station.ready_center) if cfg.station.ready_center else None,
+        "drop_height_m": cfg.station.ball_drop_height_m,
+        "drop_velocity": list(cfg.station.ball_drop_velocity) if cfg.station.ball_drop_velocity else None,
+    }
+
+
+_ALLOWED_OPTIONS = {
+    "mode",
+    "port",
+    "home",
+    "max_joint_speed",
+    "kp_scale",
+    "kd_scale",
+    "require_grip",
+    "set_paddle_payload",
+    "project_dir",
+    "read_only",
+    "realtime",
+    "embodiment",
+    "ready_center",
+    "drop_height_m",
+    "drop_velocity",
+}
+
+
+def create(ctx: DriverContext) -> RobotDriver:
+    """Entry point factory for the ``litearm`` / ``mujoco`` driver plugins."""
+    unknown = sorted(set(ctx.options) - _ALLOWED_OPTIONS)
+    if unknown:
+        raise DriverPluginError(
+            f"unknown option(s) for driver plugin {ctx.plugin!r}: {', '.join(unknown)}"
+        )
+    options = _legacy_options(ctx)
+    options.update(dict(ctx.options))
+    if ctx.plugin == "mujoco" and "mode" not in dict(ctx.options):
+        options["mode"] = "mujoco"
+    options["read_only"] = ctx.read_only
+    options.setdefault("max_joint_speed", ctx.max_joint_speed)
+    return LitearmArmDriver(**options)
+
+
+def create_local_policy(cfg, checkpoint: str | None = None):
+    """Entry point factory for ``policy.backend: local`` (NumpyMLPPolicy from the project)."""
+    if not getattr(cfg.policy, "npz_path", ""):
+        raise DriverError("policy.npz_path is required when policy.backend is 'local'")
+    project = find_project_dir(cfg.driver.project_dir or None)
+    _import_driver_modules(project)
+    from rebot_lab.policy_io import NumpyMLPPolicy  # type: ignore
+
+    return NumpyMLPPolicy(Path(cfg.policy.npz_path).expanduser())
+
+
+__all__ = ["LitearmArmDriver", "create", "create_local_policy", "find_project_dir"]

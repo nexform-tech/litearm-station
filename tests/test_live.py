@@ -611,15 +611,19 @@ class ServiceLiveAndBallTest(unittest.TestCase):
     def test_start_and_reset_toss_ball_and_live_updates(self) -> None:
         cfg = self._cfg()
         creds = Credentials(api_key="lta_key", api_url="http://localhost:3000")
-        driver = FakeArmDriver(max_joint_speed=0.5)
-        tossed: list[tuple] = []
-        original_reset = driver.reset_ball
+        driver = FakeArmDriver(
+            max_joint_speed=0.5,
+            ball_pos=np.array([0.44, 0.0, 0.50]),
+            ball_vel=np.array([0.0, 0.0, 0.0]),
+        )
+        tossed: list[bool] = []
+        original_reset = driver.reset_episode
 
-        def reset_ball(pos, vel=None):
-            tossed.append((np.asarray(pos, dtype=float).copy(), vel))
-            return original_reset(pos, vel)
+        def reset_episode():
+            tossed.append(True)
+            return original_reset()
 
-        driver.reset_ball = reset_ball  # type: ignore[method-assign]
+        driver.reset_episode = reset_episode  # type: ignore[method-assign]
         created: list[FakeBridge] = []
 
         def factory(service):
@@ -638,16 +642,14 @@ class ServiceLiveAndBallTest(unittest.TestCase):
             self.assertIs(service.live, created[0])
             self.assertTrue(service.command("start")["ok"])
             time.sleep(0.15)
-            ball = driver.ball_state()
-            self.assertIsNotNone(ball)
+            ball = driver.observe_parts(["ball_pos", "ball_vel"])
+            self.assertIsNotNone(ball.get("ball_pos"))
             self.assertEqual(len(tossed), 1)
-            np.testing.assert_allclose(tossed[0][0], [0.44, 0.0, 0.36 + cfg.station.ball_drop_height_m])
             self.assertTrue(created[0].updates)
             self.assertEqual(created[0].updates[-1]["status"], "running")
             self.assertTrue(service.snapshot()["live"]["enabled"])
             self.assertTrue(service.command("reset")["ok"])
             self.assertEqual(len(tossed), 2)
-            np.testing.assert_allclose(tossed[1][0], [0.44, 0.0, 0.36 + cfg.station.ball_drop_height_m])
         finally:
             service.shutdown()
         self.assertTrue(created[0].closed)

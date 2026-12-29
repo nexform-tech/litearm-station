@@ -1,0 +1,6 @@
+[litearm_station.drivers]
+litearm = litearm_driver_litearm:create
+mujoco = litearm_driver_litearm:create
+
+[litearm_station.policies]
+local = litearm_driver_litearm:create_local_policy

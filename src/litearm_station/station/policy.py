@@ -5,7 +5,7 @@ starts driving, the selection is resolved against the station's embodiment:
 
 * every adapter declares the embodiments and action spaces its model schema supports;
 * ``action_space="joint"`` feeds normalized 7-DOF joint targets straight to the
-  controller (the bounce policy is one such adapter);
+  controller (the generic joint policy is one such adapter);
 * ``action_space="eef"`` is accepted **only** when an explicit EEF->joint mapper
   (IK or a model action-schema declaration) is registered for the embodiment.  When
   no mapper is declared the selection is refused instead of guessing.
@@ -133,43 +133,6 @@ class PolicyAdapter(Protocol):
     ) -> Any: ...
 
 
-class BouncePolicyAdapter:
-    """Bounce checkpoint adapter: embodiment ``litearm-pingpong``, ``joint`` actions."""
-
-    name = "bounce"
-    embodiments = ("litearm-pingpong", "")
-    action_spaces = ("joint",)
-
-    def supports_embodiment(self, embodiment: str) -> bool:
-        return "*" in self.embodiments or (embodiment or "") in self.embodiments
-
-    def open(
-        self,
-        selection: PolicySelection,
-        *,
-        cfg: Any,
-        creds: Any,
-        ready: np.ndarray,
-        ready_center: np.ndarray,
-        settings: Any = None,
-        eef_mapper: EefToJointMapper | None = None,
-    ) -> Any:
-        if eef_mapper is not None:
-            raise PolicyCompatibilityError("bounce policy schema is joint-space; eef mapping does not apply")
-        checkpoint = (selection.checkpoint or cfg.policy.checkpoint or "").strip()
-        if not checkpoint:
-            raise PolicyCompatibilityError("no checkpoint selected and policy.checkpoint is empty")
-        if settings is None:
-            from ..config import build_policy_settings
-
-            settings = build_policy_settings(cfg, creds)
-        from ..policy_client import RemoteBouncePolicy
-
-        settings_for_model = dataclasses.replace(settings, checkpoint=checkpoint)
-        policy = RemoteBouncePolicy(settings_for_model, ready, ready_center)
-        return policy.open()
-
-
 @dataclass(frozen=True)
 class ResolvedPolicy:
     adapter: Any
@@ -245,12 +208,12 @@ class PolicyRegistry:
 
 
 class GenericJointPolicyAdapter:
-    """Joint-space model adapter for non-LiteArm embodiments (e.g. SO-101, B14)."""
+    """Joint-space DreamLabs adapter driven by the model's ``embodiment_config``."""
 
     name = "generic-joint"
     action_spaces = ("joint",)
 
-    def __init__(self, embodiments: tuple[str, ...] = ("so101",)) -> None:
+    def __init__(self, embodiments: tuple[str, ...] = ("*",)) -> None:
         self.embodiments = tuple(embodiments)
 
     def supports_embodiment(self, embodiment: str) -> bool:
@@ -276,37 +239,24 @@ class GenericJointPolicyAdapter:
             from ..config import build_policy_settings
 
             settings = build_policy_settings(cfg, creds)
-        from ..policy_client import RemoteActionPolicy
+        from ..policy_client import RemoteEmbodimentPolicy
 
         settings_for_model = dataclasses.replace(settings, checkpoint=checkpoint)
-        schema = getattr(cfg.policy, "observation_schema", None) or {}
-        raw_parts = schema.get("parts") if isinstance(schema, Mapping) else None
-        parts: list[str] = []
-        if isinstance(raw_parts, list):
-            for item in raw_parts:
-                name = item.get("name") if isinstance(item, Mapping) else item
-                if isinstance(name, str) and name:
-                    parts.append(name)
-        action_key = "action.joint"
-        action_schema = getattr(cfg.policy, "action_schema", None)
-        if isinstance(action_schema, Mapping):
-            keys = [k for k in action_schema.keys() if k not in ("type", "dim")]
-            if len(keys) == 1:
-                action_key = f"action.{keys[0]}"
-        policy = RemoteActionPolicy(
+        prompt = str(getattr(cfg.live, "prompt", "") or "")
+        return RemoteEmbodimentPolicy(
             settings_for_model,
             ready,
             ready_center,
-            action_key=action_key,
-            parts=parts or None,
-            centered=bool(schema.get("center", False)) if isinstance(schema, Mapping) else False,
+            embodiment_config=getattr(cfg.policy, "embodiment_config", None),
+            observation_schema=getattr(cfg.policy, "observation_schema", None),
+            action_schema=getattr(cfg.policy, "action_schema", None),
             action_hz=cfg.policy.action_hz,
-        )
-        return policy.open()
+            prompt=prompt,
+        ).open()
 
 
 def default_policy_registry() -> PolicyRegistry:
-    return PolicyRegistry([BouncePolicyAdapter(), GenericJointPolicyAdapter()])
+    return PolicyRegistry([GenericJointPolicyAdapter()])
 
 
 def open_policy_from_registry(
@@ -337,7 +287,6 @@ def open_policy_from_registry(
 
 __all__ = [
     "ACTION_SPACES",
-    "BouncePolicyAdapter",
     "EefToJointMapper",
     "GenericJointPolicyAdapter",
     "JOINT_ACTION_DIM",

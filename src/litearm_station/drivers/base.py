@@ -7,8 +7,10 @@
 * optional ``estop()`` (defaults to ``torque_off()``) in addition to the existing
   ``open``/``close``/``state``/``command``/``tick``/``ramp_to``/``torque_off``
   methods so the current control loop keeps working unchanged;
-* optional task-specific hooks (``ball_state``, ``reset_ball``,
-  ``mujoco_scene_snapshot``) remain available for drivers that support them.
+* optional observation providers: ``observation_parts()`` lists extra state parts the
+  driver can measure (e.g. an externally tracked object) and ``observe_parts(names)``
+  returns them; ``reset_episode()`` is a generic per-episode hook.  These keep
+  task-specific logic out of the core client.
 
 External drivers are created through :func:`litearm_station.drivers.create_driver`.
 """
@@ -136,11 +138,16 @@ class RobotDriver(ABC):
         caps["read_only"] = bool(self.read_only)
         return caps
 
-    def ball_state(self) -> tuple[np.ndarray, np.ndarray] | None:
-        return None
+    def observation_parts(self) -> set[str]:
+        """Extra state part names this driver can measure (beyond q/dq/last_action)."""
+        return set()
 
-    def reset_ball(self, pos: np.ndarray, vel: np.ndarray | None = None) -> bool:
-        """Place the ball for a new episode; returns False when the driver has no ball."""
+    def observe_parts(self, parts: Any) -> dict[str, np.ndarray | None]:
+        """Returns the requested extra state parts; missing ones are omitted/None."""
+        return {}
+
+    def reset_episode(self) -> bool:
+        """Generic per-episode reset hook (simulation resets its scene); default no-op."""
         return False
 
     def mujoco_scene_snapshot(self):

@@ -12,8 +12,8 @@ import time
 
 import numpy as np
 
-from ..embodiment import EmbodimentDescription, resolve_embodiment
-from .base import DriverContext, DriverError, RobotDriver
+from litearm_station.embodiment import EmbodimentDescription, resolve_embodiment
+from litearm_station.drivers.base import DriverContext, DriverError, RobotDriver
 
 NUM_JOINTS = 6
 
@@ -144,7 +144,7 @@ def create_so101_driver(ctx: DriverContext) -> RobotDriver:
     allowed = {"port", "read_only", "max_joint_speed", "q0", "control_dt", "embodiment"}
     unknown = sorted(set(ctx.options) - allowed)
     if unknown:
-        from .base import DriverPluginError
+        from litearm_station.drivers.base import DriverPluginError
 
         raise DriverPluginError(
             f"unknown option(s) for driver plugin 'so101': {', '.join(unknown)}"
@@ -156,3 +156,11 @@ def create_so101_driver(ctx: DriverContext) -> RobotDriver:
 
 
 __all__ = ["NUM_JOINTS", "So101SimDriver", "create_so101_driver"]
+
+
+def create(ctx: DriverContext) -> RobotDriver:
+    """Entry point factory for the ``so101`` driver plugin."""
+    return create_so101_driver(ctx)
+
+
+__all__.append("create")

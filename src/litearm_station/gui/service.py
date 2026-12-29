@@ -34,7 +34,7 @@ from ..config import (
     validate_station_config,
 )
 from ..discovery import discover_cameras, discover_serial_ports
-from ..drivers import create_driver
+from ..drivers import create_driver, load_policy_plugin_factory
 from ..platform_client import PlatformApiError, PlatformClient, PlatformUnavailable
 from ..policy_client import PolicyStats
 from ..station.controller import ControlConfig, StationController, StationState
@@ -140,13 +140,8 @@ def create_policy(
                 f"local policy backend cannot switch checkpoint: configured {configured!r}, "
                 f"requested {selected.checkpoint!r}"
             )
-        from ..drivers.litearm import _import_driver_modules, find_project_dir
-
-        project = find_project_dir(cfg.driver.project_dir or None)
-        _import_driver_modules(project)
-        from rebot_lab.policy_io import NumpyMLPPolicy  # type: ignore
-
-        return NumpyMLPPolicy(Path(cfg.policy.npz_path).expanduser())
+        factory = load_policy_plugin_factory("local")
+        return factory(cfg, selected.checkpoint)
     raise RunnerError(f"unsupported policy backend: {backend!r}")
 
 
@@ -192,19 +187,47 @@ def default_gui_policy_factory(
     return create_policy(cfg, creds, ready, ready_center, selection, registry=registry)
 
 
-def ball_in_range(
-    ball_pos: np.ndarray | None,
-    ball_vel: np.ndarray | None,
-    ready_center: np.ndarray,
-    ctrl_cfg: ControlConfig,
-) -> tuple[np.ndarray | None, np.ndarray | None]:
-    if ball_pos is None or ball_vel is None:
-        return None, None
-    if ball_pos[2] < ready_center[2] - ctrl_cfg.below_paddle_m:
-        return None, None
-    if float(np.linalg.norm(ball_pos[:2] - ready_center[:2])) > ctrl_cfg.reach_radius_m:
-        return None, None
-    return ball_pos, ball_vel
+def ensure_observation_support(driver: Any, policy: Any) -> None:
+    """Refuses a policy whose embodiment_config needs state parts this driver cannot provide."""
+    required = getattr(policy, "required_state_parts", None)
+    if not required:
+        return
+    supported = {
+        "arm_q",
+        "joint_pos",
+        "arm_dq",
+        "joint_vel",
+        "last_action",
+    }
+    provider = getattr(driver, "observation_parts", None)
+    if callable(provider):
+        try:
+            supported |= set(provider() or ())
+        except Exception:  # noqa: BLE001 - capability is advisory; fall through to refuse
+            pass
+    missing = sorted(set(required) - supported)
+    if missing:
+        name = getattr(driver, "name", type(driver).__name__)
+        raise PolicyCompatibilityError(
+            f"driver {name!r} cannot provide state part(s) {missing} required by the model's "
+            "embodiment_config; refusing to start"
+        )
+
+
+def collect_observations(driver: Any, task: Any) -> dict[str, Any]:
+    """Fetches the extra state parts the current task needs from the driver."""
+    required = getattr(task, "required_state_parts", None)
+    names = sorted(required()) if callable(required) else []
+    if not names:
+        return {}
+    provider = getattr(driver, "observe_parts", None)
+    if not callable(provider):
+        return {}
+    try:
+        result = provider(names)
+    except Exception:  # noqa: BLE001 - observation errors must not crash the loop
+        return {}
+    return dict(result) if isinstance(result, Mapping) else {}
 
 
 def policy_summary(policy: Any) -> dict[str, Any] | None:
@@ -431,6 +454,7 @@ class StationService:
                 ready_center=ready_center,
                 observation_schema=self.cfg.policy.observation_schema,
                 action_schema=self.cfg.policy.action_schema,
+                embodiment_config=self.cfg.policy.embodiment_config,
             )
             controller = StationController(
                 drv,
@@ -558,25 +582,29 @@ class StationService:
             return {"enabled": True, "connected": False, "error": self._live_error}
         return {"enabled": self._live_enabled_effective(), "connected": False}
 
-    def _toss_ball(self, controller: StationController) -> bool:
-        """Places the ball above the paddle for a new episode (simulation drivers only)."""
+    def _reset_episode(self, controller: StationController) -> bool:
+        """Generic per-episode hook: resets the policy session and lets the driver reset."""
         if self.dry_run:
             return False
+        policy = self._policy
+        reset_policy = getattr(policy, "reset_episode", None)
+        if callable(reset_policy):
+            try:
+                reset_policy()
+            except Exception as exc:  # noqa: BLE001
+                self._log("warn", f"policy episode reset failed: {exc}")
         driver = self._drv
-        reset = getattr(driver, "reset_ball", None)
-        if not callable(reset):
+        hook = getattr(driver, "reset_episode", None)
+        if not callable(hook):
             return False
-        height = float(self.cfg.station.ball_drop_height_m)
-        pos = np.asarray(controller.ready_center, dtype=float) + np.array([0.0, 0.0, height])
-        vel = self.cfg.station.ball_drop_velocity
         try:
-            tossed = reset(pos, None if vel is None else np.asarray(vel, dtype=float))
+            reset = bool(hook())
         except Exception as exc:  # noqa: BLE001
-            self._log("warn", f"ball reset failed: {exc}")
+            self._log("warn", f"driver episode reset failed: {exc}")
             return False
-        if tossed:
-            self._log("info", f"ball placed at height {height:.2f} m above paddle")
-        return bool(tossed)
+        if reset:
+            self._log("info", "episode reset")
+        return reset
 
     def shutdown(self) -> dict[str, Any]:
         self._stop_event.set()
@@ -701,7 +729,7 @@ class StationService:
                     self._log("info", "homed")
                 elif action == "reset":
                     controller.reset()
-                    self._toss_ball(controller)
+                    self._reset_episode(controller)
                     self._log("info", "reset")
                 return {"ok": True, "action": action, "state": self.state_value, "message": action}
             except Exception as exc:  # noqa: BLE001
@@ -849,6 +877,7 @@ class StationService:
                     )
                 )
                 self._policy = factory()
+                ensure_observation_support(controller.driver, self._policy)
                 self._policy_selection = PolicySelection(
                     checkpoint=self._default_checkpoint(), action_space=None
                 )
@@ -859,7 +888,7 @@ class StationService:
                 self._log("error", f"policy open failed: {exc}")
                 return {"ok": False, "action": "start", "state": self.state_value, "message": f"policy open failed: {exc}"}
         try:
-            self._toss_ball(controller)
+            self._reset_episode(controller)
             controller.start()
             self._log("info", "started")
             return {"ok": True, "action": "start", "state": self.state_value, "message": "started"}
@@ -884,7 +913,7 @@ class StationService:
             and self._selection_matches_current(selection)
         ):
             try:
-                self._toss_ball(controller)
+                self._reset_episode(controller)
                 controller.start()
                 self._log("info", "started")
                 return {"ok": True, "action": "start", "state": self.state_value, "message": "started"}
@@ -914,9 +943,12 @@ class StationService:
         self._policy_selection = None
         close_policy(old_policy)
 
+        new_policy = None
         try:
             new_policy = self._open_selected_policy(controller, selection)
+            ensure_observation_support(controller.driver, new_policy)
         except Exception as exc:  # noqa: BLE001 - model unavailable / schema / timeout
+            close_policy(new_policy)
             controller.fail_switch(f"{type(exc).__name__}: {exc}")
             message = f"policy switch failed: {type(exc).__name__}: {exc}"
             self._log("error", message)
@@ -933,7 +965,7 @@ class StationService:
         self._policy = new_policy
         self._policy_selection = selection
         self._attach_live_policy(new_policy, selection)
-        self._toss_ball(controller)
+        self._reset_episode(controller)
         self._log(
             "info",
             f"switched checkpoint={selection.checkpoint!r} action_space={space!r} state=running",
@@ -963,17 +995,10 @@ class StationService:
                     if fault and controller.state == StationState.RUNNING:
                         controller.emergency_stop(f"driver fault: {fault}")
                         self._log("error", f"fault: {fault}")
-                    ball_pos, ball_vel = (None, None)
+                    observations: dict[str, Any] = {}
                     if controller.state == StationState.RUNNING:
-                        raw_ball = drv.ball_state()
-                        if raw_ball is not None:
-                            ball_pos, ball_vel = ball_in_range(
-                                np.asarray(raw_ball[0], dtype=float),
-                                np.asarray(raw_ball[1], dtype=float),
-                                ready_center,
-                                ctrl_cfg,
-                            )
-                    res = controller.tick(q, dq, ball_pos=ball_pos, ball_vel=ball_vel, now=now)
+                        observations = collect_observations(drv, controller.task)
+                    res = controller.tick(q, dq, observations=observations, now=now)
                     drv.tick()
                     if link is not None:
                         status = "BUSY" if controller.state == StationState.RUNNING else (

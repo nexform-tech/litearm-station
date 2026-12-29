@@ -11,7 +11,7 @@ import numpy as np
 
 from litearm_station.config import ArmConfig, CameraConfig, Credentials, StationConfig
 from litearm_station.drivers import create_driver
-from litearm_station.drivers.so101 import So101SimDriver
+from litearm_driver_so101 import So101SimDriver
 from litearm_station.gui.service import StationService
 from litearm_station.setup import run_setup
 from litearm_station.station.live import LiveViewBridge

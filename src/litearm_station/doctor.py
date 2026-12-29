@@ -78,16 +78,16 @@ def run_doctor(
             record("policy endpoint", False, "skipped: no API key", warn_only=True)
         else:
             try:
-                from .policy_client import PolicyFatal, RemoteBouncePolicy
+                from .gui.service import create_policy
                 from .settings import ensure_dream_importable
 
                 ensure_dream_importable()
                 settings = build_policy_settings(cfg, creds)
                 t0 = time.perf_counter()
-                policy = RemoteBouncePolicy(
-                    settings, _zeros(7), _zeros(3)
-                ).open()
-                policy.close()
+                policy = create_policy(cfg, creds, _zeros(7), _zeros(3))
+                close = getattr(policy, "close", None)
+                if callable(close):
+                    close()
                 rtt = (time.perf_counter() - t0) * 1000.0
                 record(
                     "policy endpoint",

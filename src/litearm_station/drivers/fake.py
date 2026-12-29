@@ -40,6 +40,8 @@ class FakeArmDriver(ArmDriver):
         self._fault: str | None = None
         self._ball_pos = None if ball_pos is None else np.asarray(ball_pos, dtype=float)
         self._ball_vel = np.zeros(3) if ball_vel is None else np.asarray(ball_vel, dtype=float)
+        self._episode_ball_pos = None if self._ball_pos is None else self._ball_pos.copy()
+        self._episode_ball_vel = self._ball_vel.copy()
 
     def describe(self) -> EmbodimentDescription:
         return resolve_embodiment(
@@ -82,11 +84,28 @@ class FakeArmDriver(ArmDriver):
             self._ball_pos = self._ball_pos + self._ball_vel * self._dt
             self._ball_vel = self._ball_vel + np.array([0.0, 0.0, -9.81]) * self._dt
 
-    def reset_ball(self, pos: np.ndarray, vel: np.ndarray | None = None) -> bool:
-        if self.read_only:
+    def observation_parts(self) -> set[str]:
+        if self._ball_pos is None:
+            return set()
+        return {"ball_pos", "ball_vel"}
+
+    def observe_parts(self, parts) -> dict[str, np.ndarray | None]:
+        result: dict[str, np.ndarray | None] = {}
+        pos, vel = None, None
+        if self._ball_pos is not None:
+            pos, vel = self._ball_pos.copy(), self._ball_vel.copy()
+        for name in parts:
+            if name == "ball_pos":
+                result[name] = pos
+            elif name == "ball_vel":
+                result[name] = vel
+        return result
+
+    def reset_episode(self) -> bool:
+        if self.read_only or self._ball_pos is None:
             return False
-        self._ball_pos = np.asarray(pos, dtype=float).copy()
-        self._ball_vel = np.zeros(3) if vel is None else np.asarray(vel, dtype=float).copy()
+        self._ball_pos = self._episode_ball_pos.copy() if self._episode_ball_pos is not None else self._ball_pos.copy()
+        self._ball_vel = self._episode_ball_vel.copy() if self._episode_ball_vel is not None else np.zeros(3)
         return True
 
     def ramp_to(self, q_goal: np.ndarray, max_vel: float = 0.35, settle_s: float = 0.3) -> None:
@@ -120,7 +139,3 @@ class FakeArmDriver(ArmDriver):
     def fault_reason(self) -> str | None:
         return self._fault
 
-    def ball_state(self) -> tuple[np.ndarray, np.ndarray] | None:
-        if self._ball_pos is None:
-            return None
-        return self._ball_pos.copy(), self._ball_vel.copy()

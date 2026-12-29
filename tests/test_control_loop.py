@@ -7,7 +7,7 @@ import numpy as np
 from litearm_station.certification import certify_driver
 from litearm_station.config import ArmConfig, StationConfig, config_from_dict, config_to_dict, ConfigError
 from litearm_station.drivers.fake import FakeArmDriver
-from litearm_station.drivers.so101 import So101SimDriver
+from litearm_driver_so101 import So101SimDriver
 from litearm_station.embodiment import get_embodiment
 from litearm_station.station.chunks import ChunkConfig, ChunkPlayer
 from litearm_station.station.controller import ControlConfig, StationController, StationState

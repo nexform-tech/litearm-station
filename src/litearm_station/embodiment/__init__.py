@@ -4,7 +4,7 @@ An embodiment describes what a robot physically is: joints and their limits,
 grippers, arm count / mobile base flags, supported action spaces, camera roles
 and the home pose.  Drivers return one from ``describe()``; later batches
 (B14) will drive observation construction and action mapping from it instead
-of hard-coding the 27-dim bounce layout.
+of hard-coding one model's observation layout.
 
 This module only defines the description model and the built-in embodiments;
 it does not change the control loop.
@@ -230,7 +230,7 @@ def litearm_pingpong_embodiment(
     home: Sequence[float] | None = None,
     max_velocity: float | None = None,
 ) -> EmbodimentDescription:
-    """7-DOF LiteArm paddle arm used by the ping-pong bounce task."""
+    """7-DOF LiteArm arm (legacy embodiment id ``litearm-pingpong``)."""
     return EmbodimentDescription(
         id="litearm-pingpong",
         display_name="LiteArm 7-DOF ping-pong arm",

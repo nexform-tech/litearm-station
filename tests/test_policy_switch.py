@@ -179,12 +179,12 @@ class ControllerSwitchTest(unittest.TestCase):
 
 
 class PolicyRegistryTest(unittest.TestCase):
-    def test_joint_selection_resolves_bounce_adapter(self) -> None:
+    def test_joint_selection_resolves_generic_adapter(self) -> None:
         registry = default_policy_registry()
         resolved = registry.resolve(
             PolicySelection(checkpoint="local/model", action_space="joint"), "litearm-pingpong"
         )
-        self.assertEqual(resolved.adapter.name, "bounce")
+        self.assertEqual(resolved.adapter.name, "generic-joint")
         self.assertEqual(resolved.action_space, "joint")
         resolved_none = registry.resolve(
             PolicySelection(checkpoint="local/model", action_space=None), "litearm-pingpong"
@@ -210,12 +210,12 @@ class PolicyRegistryTest(unittest.TestCase):
         self.assertIn("eef", str(raised.exception))
         self.assertIn("refusing to guess", str(raised.exception))
 
-    def test_unsupported_embodiment_rejected(self) -> None:
+    def test_joint_selection_is_embodiment_agnostic(self) -> None:
         registry = default_policy_registry()
-        with self.assertRaises(PolicyCompatibilityError):
-            registry.resolve(
-                PolicySelection(checkpoint="local/model", action_space="joint"), "other-robot"
-            )
+        resolved = registry.resolve(
+            PolicySelection(checkpoint="local/model", action_space="joint"), "other-robot"
+        )
+        self.assertEqual(resolved.adapter.name, "generic-joint")
 
     def test_eef_with_explicit_mapper_maps_actions(self) -> None:
         class EefPolicy:

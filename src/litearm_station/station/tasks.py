@@ -1,8 +1,13 @@
-"""Task plugins: observation construction driven by embodiment + model schema (B14).
+"""Task plugins: observation construction driven by body/model contracts.
 
-The legacy ping-pong bounce task builds the 27-dim observation used by the existing
-model-online checkpoint.  ``GenericTask`` builds observations for any embodiment and
-model ``observation_schema``; actions are mapped through ``action_schema``.
+Observations are built per *embodiment config* (the DreamLabs ``embodiment_config``
+format: ``state`` / ``action`` part spans, ``video`` roles) or, for legacy
+``station.yaml`` files, from the schema parts (``observation_schema`` /
+``action_schema``).  Nothing here knows a specific task or robot.
+
+``EmbodimentTask`` builds the flat state vector in the order of the embodiment
+config's ``state`` spans.  ``GenericTask`` keeps the legacy part-schema path so
+existing configs keep working.
 """
 
 from __future__ import annotations
@@ -16,6 +21,76 @@ from .safety import SafetyError
 
 OBS_DIM = 27
 DEFAULT_GENERIC_PARTS = ("joint_pos", "joint_vel", "last_action")
+DEFAULT_STATE_PARTS = ("joint_pos", "joint_vel", "ball_pos", "ball_vel", "last_action")
+
+# State part names the core can resolve from (q, dq, last_action) without a driver.
+_CORE_STATE_PARTS = {
+    "arm_q": "q",
+    "joint_pos": "q",
+    "arm_dq": "dq",
+    "joint_vel": "dq",
+    "last_action": "last_action",
+}
+
+
+def parse_state_spans(config: Mapping[str, Any] | None) -> list[tuple[str, int, int]]:
+    """Parses ``embodiment_config.state`` into ordered ``(name, start, end)`` spans."""
+    if not isinstance(config, Mapping):
+        return []
+    state = config.get("state")
+    if not isinstance(state, Mapping) or not state:
+        return []
+    spans: list[tuple[str, int, int]] = []
+    for name, span in state.items():
+        if not isinstance(name, str) or not name:
+            raise SafetyError(f"embodiment_config.state part name must be a non-empty string: {name!r}")
+        parsed = _span(name, span, "state")
+        spans.append((name, parsed[0], parsed[1]))
+    spans.sort(key=lambda item: item[1])
+    return spans
+
+
+def parse_action_spans(config: Mapping[str, Any] | None) -> list[tuple[str, int, int]]:
+    """Parses ``embodiment_config.action`` into ordered ``(name, start, end)`` spans."""
+    if not isinstance(config, Mapping):
+        return []
+    action = config.get("action")
+    if not isinstance(action, Mapping) or not action:
+        return []
+    spans: list[tuple[str, int, int]] = []
+    for name, span in action.items():
+        if not isinstance(name, str) or not name:
+            raise SafetyError(f"embodiment_config.action part name must be a non-empty string: {name!r}")
+        parsed = _span(name, span, "action")
+        spans.append((name, parsed[0], parsed[1]))
+    spans.sort(key=lambda item: item[1])
+    return spans
+
+
+def _span(name: str, span: Any, group: str) -> tuple[int, int]:
+    if (
+        not isinstance(span, (list, tuple))
+        or len(span) != 2
+        or not all(isinstance(v, int) and not isinstance(v, bool) for v in span)
+    ):
+        raise SafetyError(f"embodiment_config.{group}.{name} must be [start, end] integers, got {span!r}")
+    start, end = int(span[0]), int(span[1])
+    if start < 0 or end <= start:
+        raise SafetyError(f"embodiment_config.{group}.{name} has invalid span {span!r}")
+    return start, end
+
+
+def validate_state_spans(spans: Sequence[tuple[str, int, int]]) -> int:
+    """Checks that spans tile ``[0, width)`` with no gap or overlap; returns width."""
+    cursor = 0
+    for name, start, end in spans:
+        if start != cursor:
+            raise SafetyError(
+                f"embodiment_config.state part {name!r} starts at {start}, expected {cursor} "
+                "(parts must tile the state vector with no gap or overlap)"
+            )
+        cursor = end
+    return cursor
 
 
 class Task:
@@ -36,21 +111,83 @@ class Task:
         last_raw: np.ndarray,
         ball_pos: np.ndarray | None,
         ball_vel: np.ndarray | None,
+        observations: Mapping[str, Any] | None = None,
     ) -> np.ndarray | None:
         raise NotImplementedError
 
     def accepts_ball(self) -> bool:
         return False
 
+    def required_state_parts(self) -> set[str]:
+        """State part names that must be supplied by a driver/observation provider."""
+        return set()
 
-class BounceTask(Task):
-    """Legacy 27-dim ping-pong observation (q-ready, dq, ball-center, ball_vel, last_raw)."""
 
-    name = "bounce"
-    requires_ball = True
+class EmbodimentTask(Task):
+    """Observation vector assembled from an embodiment config's state parts.
 
-    def __init__(self, joint_count: int = 7) -> None:
-        super().__init__(joint_count, 3 * joint_count + 6)
+    Each part is resolved from the robot state (``arm_q``/``joint_pos``,
+    ``arm_dq``/``joint_vel``, ``last_action``), the legacy ``ball_pos`` /
+    ``ball_vel`` inputs, or the generic ``observations`` mapping provided by the
+    driver plugin.  A missing part returns ``None`` so the control loop holds the
+    safe pose instead of driving the policy with stale data.
+    """
+
+    name = "embodiment"
+
+    def __init__(self, joint_count: int, state_spans: Sequence[tuple[str, int, int]]) -> None:
+        self.joint_count = int(joint_count)
+        self.state_spans = list(state_spans)
+        self.width = validate_state_spans(self.state_spans)
+        super().__init__(self.joint_count, self.width)
+
+    @classmethod
+    def from_config(cls, joint_count: int, config: Mapping[str, Any] | None) -> "EmbodimentTask":
+        return cls(joint_count, parse_state_spans(config))
+
+    def required_state_parts(self) -> set[str]:
+        return {name for name, _, _ in self.state_spans if name not in _CORE_STATE_PARTS}
+
+    def accepts_ball(self) -> bool:
+        return any(name in ("ball_pos", "ball_vel") for name, _, _ in self.state_spans)
+
+    def _value(
+        self,
+        name: str,
+        width: int,
+        *,
+        q: np.ndarray,
+        dq: np.ndarray,
+        last_raw: np.ndarray,
+        ball_pos: np.ndarray | None,
+        ball_vel: np.ndarray | None,
+        observations: Mapping[str, Any] | None,
+    ) -> np.ndarray | None:
+        source = _CORE_STATE_PARTS.get(name)
+        if source == "q":
+            value: Any = q
+        elif source == "dq":
+            value = dq
+        elif source == "last_action":
+            value = last_raw
+        elif name == "ball_pos":
+            value = observations.get(name) if observations and name in observations else ball_pos
+        elif name == "ball_vel":
+            value = observations.get(name) if observations and name in observations else ball_vel
+        elif observations and name in observations:
+            value = observations[name]
+        else:
+            return None
+        if value is None:
+            return None
+        arr = np.asarray(value, dtype=np.float64).reshape(-1)
+        if arr.shape != (width,):
+            raise SafetyError(
+                f"state part {name!r} has {arr.shape[0]} values, embodiment config expects {width}"
+            )
+        if not np.isfinite(arr).all():
+            raise SafetyError(f"state part {name!r} contains non-finite values")
+        return arr
 
     def build_obs(
         self,
@@ -62,20 +199,36 @@ class BounceTask(Task):
         last_raw: np.ndarray,
         ball_pos: np.ndarray | None,
         ball_vel: np.ndarray | None,
+        observations: Mapping[str, Any] | None = None,
     ) -> np.ndarray | None:
-        if ball_pos is None or ball_vel is None:
-            return None
-        obs = np.concatenate(
-            (
-                np.asarray(q, dtype=np.float64) - ready,
-                np.asarray(dq, dtype=np.float64),
-                np.asarray(ball_pos, dtype=np.float64) - ready_center,
-                np.asarray(ball_vel, dtype=np.float64),
-                np.asarray(last_raw, dtype=np.float64),
+        q_arr = np.asarray(q, dtype=np.float64).reshape(-1)
+        dq_arr = np.asarray(dq, dtype=np.float64).reshape(-1)
+        last = np.asarray(last_raw, dtype=np.float64).reshape(-1)
+        if q_arr.shape != (self.joint_count,) or dq_arr.shape != (self.joint_count,):
+            raise SafetyError(
+                f"state has {q_arr.shape}/{dq_arr.shape}, expected ({self.joint_count},)"
             )
-        )
+        segments: list[np.ndarray] = []
+        for name, start, end in self.state_spans:
+            width = end - start
+            value = self._value(
+                name,
+                width,
+                q=q_arr,
+                dq=dq_arr,
+                last_raw=last,
+                ball_pos=ball_pos,
+                ball_vel=ball_vel,
+                observations=observations,
+            )
+            if value is None:
+                return None
+            segments.append(value)
+        obs = np.concatenate(segments) if segments else np.zeros(0)
         if obs.shape != (self.observation_dim,) or not np.isfinite(obs).all():
-            raise SafetyError("observation is invalid or non-finite")
+            raise SafetyError(
+                f"observation has shape {obs.shape}, expected ({self.observation_dim},) finite"
+            )
         return obs.astype(np.float32)
 
 
@@ -85,8 +238,8 @@ def _parts_from_schema(schema: Mapping[str, Any] | None) -> list[dict[str, Any]]
     if not isinstance(schema, Mapping):
         raise SafetyError("observation_schema must be a mapping")
     kind = schema.get("type")
-    if kind == "bounce-27":
-        return [{"name": "bounce"}]
+    if kind == "bounce-27":  # legacy alias kept for old station.yaml files
+        return [{"name": name} for name in DEFAULT_STATE_PARTS]
     raw_parts = schema.get("parts")
     if raw_parts is None:
         return [{"name": name} for name in DEFAULT_GENERIC_PARTS]
@@ -135,9 +288,7 @@ def map_action_row(
     obs: np.ndarray | None = None,
 ) -> np.ndarray:
     """Maps a model action row to a normalized joint action for the controller."""
-    arr = np.asarray(raw, dtype=np.float64)
-    if arr.ndim != 1:
-        raise SafetyError(f"action row must be 1-D, got shape {arr.shape}")
+    arr = np.asarray(raw, dtype=np.float64).reshape(-1)
     if not np.isfinite(arr).all():
         raise SafetyError("policy action contains non-finite values")
     if action_space == "eef":
@@ -171,7 +322,7 @@ def map_action_row(
 
 
 class GenericTask(Task):
-    """Observation vector driven by the embodiment and the model's observation_schema."""
+    """Legacy part-schema task (observation_schema parts, centered joints/ball)."""
 
     name = "generic"
     requires_ball = False
@@ -187,6 +338,8 @@ class GenericTask(Task):
         self.parts = _parts_from_schema(observation_schema)
         self.observation_schema = dict(observation_schema or {})
         self.centered = bool(self.observation_schema.get("center", False))
+        if self.observation_schema.get("type") == "bounce-27":
+            self.centered = True
         self.action_schema = normalize_action_schema(action_schema)
         self.joint_count = embodiment.joint_count
         dims = [self._part_dim(part) for part in self.parts]
@@ -204,7 +357,6 @@ class GenericTask(Task):
             return int(part["dim"])
         n = self.joint_count
         return {
-            "bounce": 3 * n + 6,
             "joint_pos": n,
             "joint_vel": n,
             "last_action": n,
@@ -213,7 +365,12 @@ class GenericTask(Task):
         }.get(str(name), 0)
 
     def accepts_ball(self) -> bool:
-        return any(p.get("name") in ("ball_pos", "ball_vel", "bounce") for p in self.parts)
+        return any(p.get("name") in ("ball_pos", "ball_vel") for p in self.parts)
+
+    def required_state_parts(self) -> set[str]:
+        if self.accepts_ball():
+            return {"ball_pos", "ball_vel"}
+        return set()
 
     def build_obs(
         self,
@@ -225,6 +382,7 @@ class GenericTask(Task):
         last_raw: np.ndarray,
         ball_pos: np.ndarray | None,
         ball_vel: np.ndarray | None,
+        observations: Mapping[str, Any] | None = None,
     ) -> np.ndarray | None:
         q_arr = np.asarray(q, dtype=np.float64).reshape(-1)
         dq_arr = np.asarray(dq, dtype=np.float64).reshape(-1)
@@ -233,23 +391,16 @@ class GenericTask(Task):
             raise SafetyError(
                 f"state has {q_arr.shape}/{dq_arr.shape}, expected ({self.joint_count},)"
             )
+        if observations:
+            if ball_pos is None and observations.get("ball_pos") is not None:
+                ball_pos = np.asarray(observations["ball_pos"], dtype=np.float64).reshape(-1)
+            if ball_vel is None and observations.get("ball_vel") is not None:
+                ball_vel = np.asarray(observations["ball_vel"], dtype=np.float64).reshape(-1)
         segments: list[np.ndarray] = []
         for part in self.parts:
             name = str(part.get("name"))
             scale = float(part.get("scale", 1.0))
-            if name == "bounce":
-                if ball_pos is None or ball_vel is None:
-                    return None
-                segments.extend(
-                    [
-                        q_arr - ready,
-                        dq_arr,
-                        np.asarray(ball_pos, dtype=np.float64) - ready_center,
-                        np.asarray(ball_vel, dtype=np.float64),
-                        last,
-                    ]
-                )
-            elif name == "joint_pos":
+            if name == "joint_pos":
                 segments.append((q_arr - ready) if self.centered or part.get("center") else q_arr)
             elif name == "joint_vel":
                 segments.append(dq_arr)
@@ -277,6 +428,79 @@ class GenericTask(Task):
         return obs.astype(np.float32)
 
 
+def default_embodiment_config(
+    observation_schema: Mapping[str, Any] | None = None,
+    action_schema: Mapping[str, Any] | None = None,
+    joint_count: int = 7,
+) -> dict[str, Any]:
+    """Builds an ``embodiment_config`` from legacy station.yaml schema fields.
+
+    Used as a fallback when the inference service/model record does not carry an
+    ``embodiment_config`` yet.
+    """
+    n = int(joint_count)
+    parts: list[str] = []
+    centered = False
+    if isinstance(observation_schema, Mapping):
+        if observation_schema.get("type") == "bounce-27":
+            parts = list(DEFAULT_STATE_PARTS)
+            centered = True
+        else:
+            raw = observation_schema.get("parts")
+            if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+                for item in raw:
+                    name = item.get("name") if isinstance(item, Mapping) else item
+                    if isinstance(name, str) and name:
+                        parts.append(name)
+            centered = bool(observation_schema.get("center", False))
+    if not parts:
+        parts = ["joint_pos", "joint_vel", "last_action"]
+    widths = {
+        "joint_pos": n,
+        "joint_vel": n,
+        "arm_q": n,
+        "arm_dq": n,
+        "last_action": n,
+        "ball_pos": 3,
+        "ball_vel": 3,
+    }
+    state: dict[str, list[int]] = {}
+    cursor = 0
+    for name in parts:
+        mapped = {
+            "joint_pos": "arm_q",
+            "joint_vel": "arm_dq",
+            "arm_q": "arm_q",
+            "arm_dq": "arm_dq",
+        }.get(name, name)
+        width = widths.get(name)
+        if width is None:
+            continue
+        state[mapped] = [cursor, cursor + width]
+        cursor += width
+    action_name = "joint"
+    if isinstance(action_schema, Mapping):
+        keys = [
+            str(k) for k in action_schema.keys() if k not in ("type", "dim", "parts")
+        ]
+        if keys:
+            action_name = keys[0]
+        elif isinstance(action_schema.get("parts"), Mapping):
+            nested = [str(k) for k in action_schema["parts"].keys()]
+            if nested:
+                action_name = nested[0]
+    action_width = n
+    if isinstance(action_schema, Mapping):
+        raw_width = action_schema.get(action_name)
+        if isinstance(raw_width, int) and not isinstance(raw_width, bool) and raw_width > 0:
+            action_width = raw_width
+    return {
+        "state": state,
+        "action": {action_name: [0, action_width]},
+        "video": {"top": "observation.images.top"},
+    }
+
+
 def make_task(
     embodiment_id: str | None,
     *,
@@ -285,14 +509,13 @@ def make_task(
     ready_center: np.ndarray,
     observation_schema: Mapping[str, Any] | None = None,
     action_schema: Mapping[str, Any] | None = None,
+    embodiment_config: Mapping[str, Any] | None = None,
 ) -> Task:
+    config = embodiment_config
+    if isinstance(config, Mapping) and parse_state_spans(config):
+        spans = parse_state_spans(config)
+        return EmbodimentTask(joint_count, spans)
     key = (embodiment_id or "").strip()
-    schema_type = (observation_schema or {}).get("type") if isinstance(observation_schema, Mapping) else None
-    bounce = key in ("", "litearm", "litearm-pingpong") and schema_type in (None, "bounce-27")
-    if bounce and observation_schema is None and action_schema is None:
-        return BounceTask(joint_count)
-    if bounce:
-        return BounceTask(joint_count)
     try:
         desc = resolve_embodiment(key, joint_count=joint_count)
     except Exception:
@@ -305,20 +528,22 @@ def make_task(
                 for i in range(joint_count)
             ),
         )
-    return GenericTask(
-        desc,
-        observation_schema=observation_schema,
-        action_schema=action_schema,
-    )
+    config = default_embodiment_config(observation_schema, action_schema, joint_count)
+    return EmbodimentTask(joint_count, parse_state_spans(config))
 
 
 __all__ = [
-    "BounceTask",
     "DEFAULT_GENERIC_PARTS",
+    "DEFAULT_STATE_PARTS",
+    "EmbodimentTask",
     "GenericTask",
     "OBS_DIM",
     "Task",
+    "default_embodiment_config",
     "make_task",
     "map_action_row",
     "normalize_action_schema",
+    "parse_action_spans",
+    "parse_state_spans",
+    "validate_state_spans",
 ]

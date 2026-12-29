@@ -33,10 +33,11 @@ from ..drivers import create_driver
 from ..gui.service import (
     CONTROL_ACTIONS,
     StationService,
-    ball_in_range as _ball_in_range,
     close_policy as _close_policy,
+    collect_observations as _collect_observations,
     control_config as _control_config,
     create_policy,
+    ensure_observation_support as _ensure_observation_support,
     make_client as _make_client,
     policy_settings as _policy_settings,
     policy_summary as _policy_summary,
@@ -330,7 +331,7 @@ def run_robot_run(
     stop_event: threading.Event | None = None,
     stdout: Callable[[str], None] = print,
 ) -> dict[str, Any]:
-    """Run one task (closed-loop bounce when a ball source is available)."""
+    """Run one task closed-loop with the configured driver and policy."""
     if dry_run:
         return run_dry_run(cfg, duration_s=duration_s, driver=driver, stdout=stdout)
 
@@ -360,6 +361,8 @@ def run_robot_run(
         ctrl_cfg = _control_config(cfg, arm_cfg, int(ready.size))
         if pol is None:
             pol = policy_factory() if policy_factory else create_policy(cfg, creds, ready, ready_center)
+        if pol is not None:
+            _ensure_observation_support(drv, pol)
         task = make_task(
             (cfg.robot.embodiment or "").strip(),
             joint_count=int(ready.size),
@@ -367,6 +370,7 @@ def run_robot_run(
             ready_center=ready_center,
             observation_schema=cfg.policy.observation_schema,
             action_schema=cfg.policy.action_schema,
+            embodiment_config=cfg.policy.embodiment_config,
         )
         controller = StationController(
             drv,
@@ -407,8 +411,6 @@ def run_robot_run(
         next_t = time.monotonic()
         started_at = next_t
         next_log = started_at + log_interval_s
-        no_ball_since: float | None = None
-        episode_done = 0
 
         while not stop_event.is_set():
             now = time.monotonic()
@@ -421,34 +423,9 @@ def run_robot_run(
                 _log_line("robot run", f"fault: {drv.fault_reason}", stdout)
                 break
 
-            raw_ball = drv.ball_state()
-            ball_pos, ball_vel = (None, None)
-            if raw_ball is not None:
-                ball_pos, ball_vel = _ball_in_range(
-                    np.asarray(raw_ball[0], dtype=float),
-                    np.asarray(raw_ball[1], dtype=float),
-                    ready_center,
-                    ctrl_cfg,
-                )
-
-            res = controller.tick(q, dq, ball_pos=ball_pos, ball_vel=ball_vel, now=now)
+            observations = _collect_observations(drv, controller.task)
+            res = controller.tick(q, dq, observations=observations, now=now)
             drv.tick()
-
-            if raw_ball is not None:
-                if ball_pos is None:
-                    if no_ball_since is None:
-                        no_ball_since = now
-                    elif now - no_ball_since > 0.5:
-                        episode_done += 1
-                        _log_line(
-                            "robot run",
-                            f"episode {episode_done} ended (ball out of range) "
-                            f"state={controller.state.value}",
-                            stdout,
-                        )
-                        break
-                else:
-                    no_ball_since = None
 
             link.set_status("BUSY")
             link.tick_once(now)

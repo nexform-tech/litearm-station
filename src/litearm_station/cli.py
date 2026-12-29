@@ -124,6 +124,8 @@ def _robot(sub) -> None:
     run.add_argument("--duration-s", type=float, default=2.0, help="Dry-run duration (seconds)")
     run.add_argument("--max-s", type=float, default=10.0, help="Max task duration (<=0 unlimited)")
     run.add_argument("--policy-backend", choices=["platform", "local"])
+    run.add_argument("--checkpoint", help="Checkpoint to run (default: policy.checkpoint)")
+    run.add_argument("--action-space", choices=["joint", "eef"], help="Model action space")
     run.add_argument("--log-interval-s", type=float, default=5.0)
 
     up = commands.add_parser("up", help="Stay online: lease + heartbeat + accept commands")
@@ -140,6 +142,12 @@ def _robot(sub) -> None:
 
     down = commands.add_parser("down", help="Gracefully stop the local robot session")
     down.add_argument("--timeout-s", type=float, default=15.0)
+
+    log = commands.add_parser("log", help="Print the tail of the station log")
+    log.add_argument("-n", type=int, default=40, help="Number of lines (default: 40)")
+
+    report = commands.add_parser("report", help="Local preflight/report checks (PASS/PROBLEM)")
+    report.add_argument("trace", nargs="?", default=None, help="Optional run trace (CSV/JSONL)")
 
 
 def _gui(sub) -> None:
@@ -304,7 +312,7 @@ def _cmd_setup(args) -> int:
     )
     final = result["config"]
     print("[setup] next steps:")
-    print(f"  litearm robot run --task 'bounce' --dry-run --config {cfg_path}")
+    print(f"  litearm robot run --task 'your-task' --dry-run --config {cfg_path}")
     print(f"  litearm robot up --config {cfg_path}")
     print(f"  litearm devices --config {cfg_path}")
     if final.robot.id:
@@ -358,6 +366,10 @@ def _cmd_robot(args) -> int:
     if args.robot_command == "down":
         result = run_robot_down(cfg, creds, timeout_s=args.timeout_s)
         return int(result.get("exit_code", EXIT_OK))
+    if args.robot_command == "log":
+        return _cmd_robot_log(args)
+    if args.robot_command == "report":
+        return _cmd_robot_report(args, cfg, creds)
 
     apply_credentials_to_env(creds, cfg)
     if getattr(args, "driver_mode", None):
@@ -366,6 +378,16 @@ def _cmd_robot(args) -> int:
     if args.robot_command == "run":
         if args.policy_backend:
             cfg.policy.backend = args.policy_backend
+        if getattr(args, "checkpoint", None):
+            cfg.policy.checkpoint = args.checkpoint
+            if not cfg.live.model:
+                cfg.live.model = args.checkpoint
+        if getattr(args, "action_space", None) and args.action_space != "joint":
+            print(
+                "error: --action-space eef needs an explicit EEF->joint mapping; only 'joint' is supported",
+                file=sys.stderr,
+            )
+            return EXIT_ERROR
         result = run_robot_run(
             cfg,
             creds,
@@ -388,6 +410,69 @@ def _cmd_robot(args) -> int:
         )
         return int(result.get("exit_code", EXIT_OK))
     raise SystemExit(f"unknown robot command: {args.robot_command}")
+
+
+# -- robot log / report ------------------------------------------------------------
+
+
+def _cmd_robot_log(args) -> int:
+    home = os.environ.get("LITEARM_HOME", "~/.litearm")
+    candidates = [
+        Path(home).expanduser() / "logs" / "station.jsonl",
+        Path(home).expanduser() / "station.log",
+    ]
+    log_dir = os.environ.get("LITEARM_LOG_DIR", "").strip()
+    if log_dir:
+        candidates.insert(0, Path(log_dir).expanduser() / "station.jsonl")
+    path = next((p for p in candidates if p.is_file()), None)
+    if path is None:
+        print("no station log found")
+        return EXIT_OK
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    count = max(1, int(args.n))
+    for line in lines[-count:]:
+        print(line)
+    return EXIT_OK
+
+
+def _cmd_robot_report(args, cfg, creds) -> int:
+    """Local PASS/PROBLEM checks (aligned with dreamcli robot report semantics)."""
+    from .discovery import discover_cameras, discover_serial_ports
+    from .drivers import discover_driver_plugins
+    from .config import resolve_driver_plugin
+
+    problems = 0
+
+    def line(ok: bool, name: str, detail: str) -> None:
+        nonlocal problems
+        level = "PASS" if ok else "PROBLEM"
+        if not ok:
+            problems += 1
+        print(f"[{level}] {name}: {detail}")
+
+    line(bool(cfg.robot.id), "device", f"id={cfg.robot.id or '-'} serial={cfg.robot.serial or '-'}")
+    plugin = resolve_driver_plugin(cfg.driver)
+    available = discover_driver_plugins()
+    line(plugin in available, "driver plugin", f"{plugin} ({'installed' if plugin in available else 'not installed'})")
+    _, arm = cfg.primary_arm()
+    line(bool(arm.home), "home pose", f"{len(arm.home)} joints")
+    line(len(cfg.cameras) > 0, "cameras config", f"{list(cfg.cameras.keys()) or 'none'}")
+    if plugin == "litearm" and cfg.driver.mode != "mujoco":
+        ports = discover_serial_ports()
+        line(bool(ports or arm.port), "serial port", arm.port or (", ".join(ports) if ports else "none found"))
+    if cfg.live.enabled:
+        cams = discover_cameras() if any(c.type in ("", "v4l2") for c in cfg.cameras.values()) else []
+        line(True, "live view", f"relay={cfg.live.relay_url or creds.resolved_gateway_url(cfg)} cameras={len(cfg.cameras)}")
+    trace = getattr(args, "trace", None)
+    if trace:
+        path = Path(trace).expanduser()
+        if not path.is_file():
+            line(False, "trace", f"not found: {path}")
+        else:
+            rows = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            line(len(rows) > 0, "trace", f"{len(rows)} lines in {path}")
+    print(f"[report] {'PROBLEM' if problems else 'PASS'} ({problems} problem(s))")
+    return EXIT_ERROR if problems else EXIT_OK
 
 
 # -- gui ---------------------------------------------------------------------------
