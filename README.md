@@ -13,7 +13,7 @@ litearm-station/
 ├── src/litearm_station/          # 客户端核心（静态注册驱动/相机，不依赖具体驱动包）
 ├── packages/                     # 硬件驱动包 monorepo（各自独立 pyproject/wheel）
 │   ├── litearm-driver-litearm/           # 真机驱动
-│   ├── litearm-driver-litearm-mujoco/    # 仿真驱动 + mujoco 相机 + 场景资产
+│   ├── litearm-driver-litearm-mujoco/    # 仿真驱动 + mujoco 相机 + 场景资产（仅本地保留、不提交）
 │   └── litearm-driver-so101/
 ├── sdk/                          # git submodule（钉住 commit）
 │   ├── litearm-python/           # LiteArm SDK（nexform-tech/litearm-python）

@@ -81,11 +81,10 @@ if find "$real_pkg/src" -type d \( -name mjcf -o -name meshes \) -print | grep -
   fail_step "$real_pkg: simulation assets (mjcf/meshes) must live in the simulation driver package"
 fi
 
-# 5c. Simulation driver exists separately and depends one-way on the real driver package.
+# 5c. If the local-only simulation driver package is present, check it stays isolated.
+#     It is gitignored and not committed (only kept on developer machines that need simulation).
 sim_pkg="packages/litearm-driver-litearm-mujoco"
-if [ ! -f "$sim_pkg/pyproject.toml" ]; then
-  fail_step "$sim_pkg: missing simulation driver package"
-else
+if [ -f "$sim_pkg/pyproject.toml" ]; then
   if ! grep -qE 'litearm-driver-litearm>=[0-9.]+,<[0-9.]+' "$sim_pkg/pyproject.toml"; then
     fail_step "$sim_pkg: missing bounded dependency on litearm-driver-litearm"
   fi
@@ -114,7 +113,7 @@ if [ -n "$tracked_bad" ]; then
 fi
 
 # 8. No generated residue on disk (skip .git, local dependency dirs and SDK submodules).
-disk_bad="$(find . \( -name .git -o -name .venv -o -name node_modules -o -name sdk \) -prune -o \
+disk_bad="$(find . \( -name .git -o -name .venv -o -name node_modules -o -name sdk -o -path ./packages/litearm-driver-litearm-mujoco \) -prune -o \
   \( -name '__pycache__' -o -name '*.egg-info' -o -name '.pytest_cache' -o -name '.ruff_cache' -o -name '.mypy_cache' \
      -o -name '*.pyc' -o -name '*.log' -o -name '.env' \
      -o -name '*.npz' -o -name '*.pt' -o -name '*.pth' -o -name '*.onnx' -o -name '*.ckpt' -o -name '*.safetensors' \) \

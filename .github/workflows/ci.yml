@@ -71,7 +71,6 @@ jobs:
         run: |
           python -m pip install ".[test,gui]"
           python -m pip install -e packages/litearm-driver-litearm \
-            -e packages/litearm-driver-litearm-mujoco \
             -e packages/litearm-driver-so101
           python -m pip install ./sdk/litearm-python ./sdk/litegrip-python
 
@@ -89,10 +88,11 @@ jobs:
           from litearm_station.drivers import discover_driver_plugins
 
           drivers = discover_driver_plugins()
-          for name in ("fake", "litearm", "mujoco", "so101"):
+          for name in ("fake", "litearm", "so101"):
               assert name in drivers, (name, drivers)
+          assert drivers["fake"] == "builtin"
           cameras = available_camera_types()
-          assert "mujoco" in cameras, cameras
+          assert "fake" in cameras and "v4l2" in cameras, cameras
           print("drivers", sorted(drivers))
           print("camera_types", cameras)
           PY

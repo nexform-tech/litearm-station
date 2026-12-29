@@ -8,7 +8,7 @@
 | 子包 | 用途 | extras | 静态注册名 |
 | --- | --- | --- | --- |
 | `litearm-driver-litearm` | LiteArm 真机驱动（可选真机夹爪）；不含仿真代码/资产 | `real` | driver `litearm` |
-| `litearm-driver-litearm-mujoco` | LiteArm MuJoCo 仿真驱动、相机与仿真资产（含可选仿真球真值本地 state 来源）；仅开发/演示，不驱动真机 | — | driver/camera `mujoco` |
+| `litearm-driver-litearm-mujoco` | LiteArm MuJoCo 仿真驱动、相机与仿真资产（含可选仿真球真值本地 state 来源）；仅开发/演示，不驱动真机。**仅本地保留、已 gitignore 不提交** | — | driver/camera `mujoco` |
 | `litearm-driver-so101` | SO-101 驱动 | — | driver `so101` |
 
 依赖方向：`litearm-driver-litearm-mujoco` → `litearm-driver-litearm` → `litearm-station`；
@@ -23,7 +23,8 @@ pip install -e ".[test,gui]"
 # 真机工作站：只装真机驱动
 pip install -e "packages/litearm-driver-litearm[real]"
 
-# 仿真/演示：再装独立仿真驱动（MuJoCo 场景资产随该 wheel 分发）
+# 仿真/演示（仅在有本地副本的机器上）：再装独立仿真驱动（MuJoCo 场景资产随该 wheel 分发）
+# 注意：packages/litearm-driver-litearm-mujoco 已被 .gitignore 忽略，不随仓库提交。
 pip install -e packages/litearm-driver-litearm-mujoco
 
 pip install -e packages/litearm-driver-so101

@@ -23,3 +23,6 @@ __pycache__/
 *.onnx
 *.ckpt
 *.safetensors
+
+# 仅本地保留的 MuJoCo 仿真驱动包（不提交；历史提交中已有旧版本）
+packages/litearm-driver-litearm-mujoco/
