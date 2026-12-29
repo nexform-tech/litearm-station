@@ -326,6 +326,200 @@ class RemoteBouncePolicy:
         return row.astype(np.float32)
 
 
+class RemoteActionPolicy:
+    """Generic joint policy over DreamAPI ``/v1/get_action`` returning action chunks.
+
+    Unlike ``RemoteBouncePolicy`` (which hard-codes the 27-dim bounce observation and
+    returns one row), this adapter returns the full ``[H, D]`` chunk so the control
+    loop can play it at ``action_hz``.  Observation names follow the station's generic
+    schema parts: ``state.arm_q``, ``state.arm_dq``, ``state.last_action``,
+    ``state.ball_pos`` and ``state.ball_vel``.
+    """
+
+    def __init__(
+        self,
+        cfg: _settings.Settings,
+        ready: np.ndarray,
+        ready_center: np.ndarray,
+        *,
+        action_key: str = "action.joint",
+        parts: list[str] | None = None,
+        centered: bool = False,
+        action_hz: float | None = None,
+    ):
+        self.cfg = cfg
+        self.ready = np.asarray(ready, dtype=np.float64).reshape(-1)
+        self.ready_center = np.asarray(ready_center, dtype=np.float64).reshape(3)
+        self.parts = list(parts or ["joint_pos", "joint_vel", "last_action"])
+        self.centered = bool(centered)
+        self.default_action_key = action_key
+        self._action_hz = float(action_hz) if action_hz else 20.0
+        self.stats = PolicyStats(_deadline_ms=cfg.deadline_ms)
+        self._client = None
+        self._dream = None
+        self._closed = False
+
+    @property
+    def dream_client(self):
+        return self._client
+
+    @property
+    def checkpoint(self) -> str:
+        return self.cfg.checkpoint
+
+    @property
+    def action_hz(self) -> float:
+        return self._action_hz
+
+    @property
+    def action_space(self) -> str:
+        return "joint"
+
+    def open(self) -> "RemoteActionPolicy":
+        if self._closed:
+            raise PolicyFatal("policy is closed")
+        if not self.cfg.api_key:
+            raise PolicyFatal("DREAM_API_KEY is not set")
+        _settings.ensure_dream_importable()
+        self.cfg.apply_environment()
+        try:
+            import dream  # noqa: E402
+
+            self._dream = dream
+            self._client = dream.DreamClient(api_key=self.cfg.api_key)
+        except Exception as exc:  # noqa: BLE001
+            self._drop_client()
+            raise PolicyFatal(f"dream client init failed: {type(exc).__name__}: {exc}") from exc
+        try:
+            models = self._client.get_models()
+            matched = next((m for m in models if m.id == self.cfg.checkpoint), None)
+            if matched is None:
+                raise PolicyFatal(
+                    f"checkpoint {self.cfg.checkpoint!r} is not in /v1/models: {[m.id for m in models]}"
+                )
+            if not matched.servable:
+                raise PolicyFatal(f"checkpoint {self.cfg.checkpoint!r} is not servable")
+            self._client.policy(
+                {
+                    "checkpoint": self.cfg.checkpoint,
+                    "action_hz": self.cfg.action_hz,
+                    "execution_horizon": self.cfg.execution_horizon,
+                    "timeout_ms": self.cfg.timeout_ms,
+                    "strict": self.cfg.strict,
+                    "_record": False,
+                }
+            )
+        except PolicyFatal:
+            self._drop_client()
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self._drop_client()
+            raise PolicyFatal(
+                f"policy open failed for checkpoint {self.cfg.checkpoint!r}: "
+                f"{type(exc).__name__}: {exc}"
+            ) from exc
+        return self
+
+    def _drop_client(self) -> None:
+        client = self._client
+        self._client = None
+        if client is not None:
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def reset_episode(self) -> None:
+        if self._client is not None:
+            self._client.reset_episode()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._drop_client()
+
+    def obs_to_parts(self, obs: np.ndarray) -> dict[str, list[float]]:
+        x = np.asarray(obs, dtype=np.float64).reshape(-1)
+        if not np.isfinite(x).all():
+            raise PolicyFatal("observation contains non-finite values")
+        n = self.ready.shape[0]
+        cursor = 0
+        parts: dict[str, list[float]] = {}
+        for name in self.parts:
+            if name == "joint_pos":
+                segment = x[cursor : cursor + n] + (self.ready if self.centered else 0.0)
+                cursor += n
+                parts["state.arm_q"] = segment.tolist()
+            elif name == "joint_vel":
+                parts["state.arm_dq"] = x[cursor : cursor + n].tolist()
+                cursor += n
+            elif name == "last_action":
+                parts["state.last_action"] = x[cursor : cursor + n].tolist()
+                cursor += n
+            elif name == "ball_pos":
+                parts["state.ball_pos"] = (x[cursor : cursor + 3] + self.ready_center).tolist()
+                cursor += 3
+            elif name == "ball_vel":
+                parts["state.ball_vel"] = x[cursor : cursor + 3].tolist()
+                cursor += 3
+            else:
+                raise PolicyFatal(f"unsupported observation part {name!r}")
+        return parts
+
+    def __call__(self, obs: np.ndarray) -> np.ndarray:
+        if self._client is None:
+            raise PolicyFatal("policy is not open; call open() first")
+        ts = time.monotonic()
+        try:
+            self._client.set_observation(
+                {self.cfg.dummy_frame_key: self.cfg.dummy_frame_b64},
+                self.obs_to_parts(obs),
+                timestamp=ts,
+            )
+        except self._dream.DreamError as exc:
+            self.stats.failures += 1
+            raise PolicyFatal(f"set_observation failed: {type(exc).__name__}: {exc}") from exc
+        t0 = time.perf_counter()
+        action = self._get_action_with_retry()
+        self.stats.record_rtt((time.perf_counter() - t0) * 1000.0)
+        per_key = action.get("per_key") if isinstance(action, dict) else None
+        if not isinstance(per_key, dict) or not per_key:
+            raise PolicyFatal("platform reply has no action rows")
+        key = self.default_action_key if self.default_action_key in per_key else next(iter(per_key))
+        rows = np.asarray(per_key[key], dtype=np.float64)
+        if rows.ndim != 2 or rows.shape[0] < 1 or not np.isfinite(rows).all():
+            raise PolicyFatal(f"{key} has invalid shape {rows.shape}")
+        return rows.astype(np.float32)
+
+    def _get_action_with_retry(self) -> dict:
+        dream = self._dream
+        attempts = max(0, int(self.cfg.retries)) + 1
+        last_exc: Exception | None = None
+        for attempt in range(attempts):
+            try:
+                return self._client.get_action()
+            except dream.DreamSessionExpired as exc:
+                self.stats.session_expired += 1
+                last_exc = exc
+                if attempt + 1 < attempts:
+                    self.stats.retries += 1
+                    continue
+            except (dream.DreamTimeout, dream.DreamProtocolError) as exc:
+                self.stats.last_error = f"{type(exc).__name__}: {exc}"
+                last_exc = exc
+                if attempt + 1 < attempts:
+                    self.stats.retries += 1
+                    time.sleep(self.cfg.retry_backoff_s)
+                    continue
+            except dream.DreamError as exc:
+                self.stats.failures += 1
+                self.stats.last_error = f"{type(exc).__name__}: {exc}"
+                raise PolicyFatal(f"{type(exc).__name__}: {exc}") from exc
+        self.stats.failures += 1
+        raise PolicyUnavailable(f"get_action failed after {attempts} attempts: {last_exc}") from last_exc
+
+
 __all__ = [
     "ACTION_DIM",
     "ACTION_KEY",
@@ -334,5 +528,6 @@ __all__ = [
     "PolicyFatal",
     "PolicyStats",
     "PolicyUnavailable",
+    "RemoteActionPolicy",
     "RemoteBouncePolicy",
 ]

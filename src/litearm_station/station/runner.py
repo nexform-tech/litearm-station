@@ -46,6 +46,7 @@ from ..gui.service import (
 )
 from ..platform_client import PlatformApiError, PlatformClient, PlatformUnavailable
 from .controller import StationController, StationState
+from .tasks import make_task
 from .errors import RunnerError
 from .link import LinkConfig, PlatformLink
 
@@ -338,7 +339,7 @@ def run_robot_run(
     api = _make_client(cfg, creds, client)
     session_id = f"run-{uuid.uuid4().hex}"
     arm_name, arm = cfg.primary_arm()
-    ready = np.asarray(arm.home, dtype=np.float64)
+    ready = np.asarray(arm.home, dtype=np.float64).reshape(-1)
 
     lock = LocalLock(device_id)
     lock.acquire(session_id, device_id)
@@ -356,11 +357,26 @@ def run_robot_run(
         open_driver = True
         arm_cfg = getattr(drv, "_arm_cfg", None)
         ready_center = _resolve_ready_center(cfg, arm_cfg)
-        ctrl_cfg = _control_config(cfg, arm_cfg)
+        ctrl_cfg = _control_config(cfg, arm_cfg, int(ready.size))
         if pol is None:
             pol = policy_factory() if policy_factory else create_policy(cfg, creds, ready, ready_center)
+        task = make_task(
+            (cfg.robot.embodiment or "").strip(),
+            joint_count=int(ready.size),
+            ready=ready,
+            ready_center=ready_center,
+            observation_schema=cfg.policy.observation_schema,
+            action_schema=cfg.policy.action_schema,
+        )
         controller = StationController(
-            drv, ready, ready_center, ctrl_cfg, policy=pol, dry_run=False
+            drv,
+            ready,
+            ready_center,
+            ctrl_cfg,
+            policy=pol,
+            dry_run=False,
+            task=task,
+            action_schema=cfg.policy.action_schema,
         )
         link = PlatformLink(
             api,

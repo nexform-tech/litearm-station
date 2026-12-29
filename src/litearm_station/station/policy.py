@@ -243,8 +243,70 @@ class PolicyRegistry:
         return ResolvedPolicy(adapter=adapter, selection=selection, action_space=space, eef_mapper=mapper)
 
 
+
+class GenericJointPolicyAdapter:
+    """Joint-space model adapter for non-LiteArm embodiments (e.g. SO-101, B14)."""
+
+    name = "generic-joint"
+    action_spaces = ("joint",)
+
+    def __init__(self, embodiments: tuple[str, ...] = ("so101",)) -> None:
+        self.embodiments = tuple(embodiments)
+
+    def supports_embodiment(self, embodiment: str) -> bool:
+        return "*" in self.embodiments or (embodiment or "") in self.embodiments
+
+    def open(
+        self,
+        selection: PolicySelection,
+        *,
+        cfg: Any,
+        creds: Any,
+        ready: np.ndarray,
+        ready_center: np.ndarray,
+        settings: Any = None,
+        eef_mapper: EefToJointMapper | None = None,
+    ) -> Any:
+        if eef_mapper is not None:
+            raise PolicyCompatibilityError("generic joint policy is joint-space; eef mapping does not apply")
+        checkpoint = (selection.checkpoint or cfg.policy.checkpoint or "").strip()
+        if not checkpoint:
+            raise PolicyCompatibilityError("no checkpoint selected and policy.checkpoint is empty")
+        if settings is None:
+            from ..config import build_policy_settings
+
+            settings = build_policy_settings(cfg, creds)
+        from ..policy_client import RemoteActionPolicy
+
+        settings_for_model = dataclasses.replace(settings, checkpoint=checkpoint)
+        schema = getattr(cfg.policy, "observation_schema", None) or {}
+        raw_parts = schema.get("parts") if isinstance(schema, Mapping) else None
+        parts: list[str] = []
+        if isinstance(raw_parts, list):
+            for item in raw_parts:
+                name = item.get("name") if isinstance(item, Mapping) else item
+                if isinstance(name, str) and name:
+                    parts.append(name)
+        action_key = "action.joint"
+        action_schema = getattr(cfg.policy, "action_schema", None)
+        if isinstance(action_schema, Mapping):
+            keys = [k for k in action_schema.keys() if k not in ("type", "dim")]
+            if len(keys) == 1:
+                action_key = f"action.{keys[0]}"
+        policy = RemoteActionPolicy(
+            settings_for_model,
+            ready,
+            ready_center,
+            action_key=action_key,
+            parts=parts or None,
+            centered=bool(schema.get("center", False)) if isinstance(schema, Mapping) else False,
+            action_hz=cfg.policy.action_hz,
+        )
+        return policy.open()
+
+
 def default_policy_registry() -> PolicyRegistry:
-    return PolicyRegistry([BouncePolicyAdapter()])
+    return PolicyRegistry([BouncePolicyAdapter(), GenericJointPolicyAdapter()])
 
 
 def open_policy_from_registry(
@@ -277,6 +339,7 @@ __all__ = [
     "ACTION_SPACES",
     "BouncePolicyAdapter",
     "EefToJointMapper",
+    "GenericJointPolicyAdapter",
     "JOINT_ACTION_DIM",
     "MappedActionPolicy",
     "PolicyAdapter",

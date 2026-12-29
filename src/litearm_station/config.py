@@ -36,7 +36,7 @@ CREDENTIAL_KEYS = (
 VALID_SAFE_STOP = ("home", "hold", "off")
 VALID_POLICY_BACKENDS = ("platform", "local")
 VALID_DRIVER_MODES = ("real", "mujoco", "fake")
-BUILTIN_DRIVER_PLUGINS = ("fake", "litearm", "mujoco")
+BUILTIN_DRIVER_PLUGINS = ("fake", "litearm", "mujoco", "so101")
 VALID_CAMERA_TYPES = ("", "v4l2", "fake", "mujoco")
 
 
@@ -252,6 +252,14 @@ class PolicyConfig:
     deadline_ms: float = 20.0
     retries: int = 2
     npz_path: str = ""
+    # Optional model contracts used by the generic control loop (B14).  ``observation_schema``
+    # describes the observation vector parts; ``action_schema`` declares action part widths.
+    observation_schema: dict[str, Any] | None = None
+    action_schema: dict[str, Any] | None = None
+    # Action-chunk starvation policy: hold -> decelerate -> safe stop after the chunk ends.
+    chunk_hold_s: float = 0.2
+    chunk_decelerate_s: float = 0.5
+    chunk_timeout_s: float = 1.0
 
 
 @dataclass
@@ -410,6 +418,16 @@ def validate_station_config(cfg: StationConfig) -> None:
         )
     if not 0 < cfg.policy.action_hz <= 500:
         raise ConfigError("policy.action_hz must be in (0, 500]")
+    for schema_name in ("observation_schema", "action_schema"):
+        value = getattr(cfg.policy, schema_name)
+        if value is not None and not isinstance(value, Mapping):
+            raise ConfigError(f"policy.{schema_name} must be a mapping or null")
+    for name in ("chunk_hold_s", "chunk_decelerate_s", "chunk_timeout_s"):
+        value = getattr(cfg.policy, name)
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
+            raise ConfigError(f"policy.{name} must be a non-negative number")
+    if cfg.policy.chunk_timeout_s < cfg.policy.chunk_hold_s + cfg.policy.chunk_decelerate_s:
+        raise ConfigError("policy.chunk_timeout_s must be >= chunk_hold_s + chunk_decelerate_s")
     if not isinstance(cfg.station.ball_drop_height_m, (int, float)) or cfg.station.ball_drop_height_m < 0:
         raise ConfigError("station.ball_drop_height_m must be a non-negative number")
     if cfg.station.ball_drop_velocity is not None:
@@ -417,13 +435,28 @@ def validate_station_config(cfg: StationConfig) -> None:
             isinstance(v, (int, float)) for v in cfg.station.ball_drop_velocity
         ):
             raise ConfigError("station.ball_drop_velocity must be 3 numbers")
+    expected_home = expected_joint_count(cfg.robot.embodiment)
     for name, arm in cfg.arms.items():
-        if len(arm.home) != 7 or not all(isinstance(v, (int, float)) for v in arm.home):
-            raise ConfigError(f"arms.{name}.home must be 7 numbers")
+        if len(arm.home) != expected_home or not all(isinstance(v, (int, float)) for v in arm.home):
+            raise ConfigError(f"arms.{name}.home must be {expected_home} numbers")
     validate_driver_config(cfg.driver)
     for name, cam in cfg.cameras.items():
         validate_camera_config(cam, f"cameras.{name}")
     validate_live_config(cfg)
+
+
+EMBODIMENT_JOINT_COUNTS = {
+    "litearm-pingpong": 7,
+    "litearm": 7,
+    "fake-7dof": 7,
+    "generic-7dof": 7,
+    "so101": 6,
+    "so101-sim": 6,
+}
+
+
+def expected_joint_count(embodiment: str | None) -> int:
+    return EMBODIMENT_JOINT_COUNTS.get((embodiment or "").strip(), 7)
 
 
 def validate_driver_config(driver: DriverConfig) -> None:

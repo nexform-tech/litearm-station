@@ -22,6 +22,7 @@ import numpy as np
 from ..config import BUILTIN_DRIVER_PLUGINS, resolve_driver_plugin
 from .base import ArmDriver, DriverContext, DriverError, DriverPluginError, RobotDriver
 from .fake import FakeArmDriver
+from .so101 import So101SimDriver, create_so101_driver
 
 __all__ = [
     "ArmDriver",
@@ -31,6 +32,7 @@ __all__ = [
     "DriverPluginError",
     "ENTRY_POINT_GROUP",
     "FakeArmDriver",
+    "So101SimDriver",
     "RobotDriver",
     "create_driver",
     "discover_driver_plugins",
@@ -107,10 +109,15 @@ def _create_mujoco(ctx: DriverContext) -> RobotDriver:
     )
 
 
+def _create_so101(ctx: DriverContext) -> RobotDriver:
+    return create_so101_driver(ctx)
+
+
 _BUILTIN_FACTORIES: dict[str, Callable[[DriverContext], RobotDriver]] = {
     "fake": _create_fake,
     "litearm": _create_litearm,
     "mujoco": _create_mujoco,
+    "so101": _create_so101,
 }
 
 
@@ -207,7 +214,7 @@ def _legacy_options(cfg: Any, plugin: str) -> dict[str, Any]:
 
 def _driver_options(cfg: Any, plugin: str) -> dict[str, Any]:
     config = dict(cfg.driver.config or {})
-    if plugin in _BUILTIN_FACTORIES:
+    if plugin in ("fake", "litearm", "mujoco"):
         options = _legacy_options(cfg, plugin)
         options.update(config)
         return options

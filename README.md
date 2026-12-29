@@ -196,3 +196,38 @@ cd ui && pnpm test
 `arm-upper-computer/settings.py` 与 `policy_client.py` 只是兼容 shim，实现已抽到
 `litearm_station.settings` / `litearm_station.policy_client`，原有
 `litearm_deploy_bounce.py --policy-backend platform` 行为不变。
+
+### 通用控制环、动作块与第二家机械臂（B14）
+
+`station/tasks.py` 把任务抽象为 `Task`：`BounceTask` 保留原 27 维颠球观测；`GenericTask` 由
+本体描述（`embodiment`）与 `policy.observation_schema`（`parts` 支持 `joint_pos`、
+`joint_vel`、`last_action`、`ball_pos`、`ball_vel`，可选 `center`/`scale`/`dim`）构造观测。
+`policy.action_schema` 声明动作 part 宽度，`action_space=joint` 直接关节目标，`eef` 必须提供显式
+映射（无映射拒绝启动）。
+
+动作块在 `station/chunks.py` 实现：模型可返回 `[H, D]` 动作块（`action_hz` 默认取
+`policy.action_hz`），控制环按 `action_hz` 缓存并线性插值播放，仅在块即将耗尽时请求下一块；
+块迟到/为空/超时时按协议执行 **hold → decelerate → safe stop**（`policy.chunk_hold_s`、
+`chunk_decelerate_s`、`chunk_timeout_s`）。限幅、EMA、看门狗、急停始终优先于动作块。
+
+第二家厂商机械臂以仿真插件 `so101` 接入（`drivers/so101.py`，6 自由度 SO-101，含夹爪）：
+
+```yaml
+robot:
+  embodiment: so101
+driver:
+  plugin: so101
+  config:
+    max_joint_speed: 0.8
+arms:
+  follower_l:
+    home: [0.0, -0.5, 0.8, -0.3, 0.0, 0.2]
+```
+
+认证测试套件（dry-run、限幅、急停、断连、看门狗、长稳）：
+
+```bash
+python -m litearm_station.certification --config ~/.litearm/station.yaml --plugin so101
+```
+
+`tests/test_so101_integration.py` 验证同一客户端完成绑定、Live View、页面选择模型 Start 推理。

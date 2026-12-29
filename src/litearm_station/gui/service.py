@@ -40,6 +40,7 @@ from ..policy_client import PolicyStats
 from ..station.controller import ControlConfig, StationController, StationState
 from ..station.errors import RunnerError
 from ..station.link import LinkConfig, PlatformLink
+from ..station.tasks import make_task
 from ..station.policy import (
     ACTION_SPACES,
     PolicyCompatibilityError,
@@ -67,23 +68,31 @@ def resolve_ready_center(cfg: StationConfig, arm_cfg: Any = None) -> np.ndarray:
     return np.zeros(3, dtype=np.float64)
 
 
-def resolve_span(cfg: StationConfig, arm_cfg: Any = None) -> np.ndarray:
+def resolve_span(cfg: StationConfig, arm_cfg: Any = None, joint_count: int = 7) -> np.ndarray:
+    count = max(1, int(joint_count))
     if cfg.station.bounce_span:
-        return np.asarray(cfg.station.bounce_span, dtype=np.float64)
-    if arm_cfg is not None and hasattr(arm_cfg, "BOUNCE_SPAN"):
+        span = np.asarray(cfg.station.bounce_span, dtype=np.float64)
+        if span.shape == (count,):
+            return span
+        return np.full(count, float(span[0]) if span.size else 0.15, dtype=np.float64)
+    if count == 7 and arm_cfg is not None and hasattr(arm_cfg, "BOUNCE_SPAN"):
         return np.broadcast_to(np.asarray(arm_cfg.BOUNCE_SPAN, dtype=np.float64), (7,)).copy()
-    return np.full(7, 0.15, dtype=np.float64)
+    return np.full(count, 0.25, dtype=np.float64)
 
 
-def control_config(cfg: StationConfig, arm_cfg: Any = None) -> ControlConfig:
+def control_config(cfg: StationConfig, arm_cfg: Any = None, joint_count: int = 7) -> ControlConfig:
     return ControlConfig(
         control_hz=cfg.station.control_hz,
         max_speed=cfg.station.max_speed,
         action_scale=cfg.station.action_scale,
         ema_alpha=cfg.station.ema_alpha,
-        span=resolve_span(cfg, arm_cfg),
+        span=resolve_span(cfg, arm_cfg, joint_count),
         watchdog_timeout_s=cfg.station.watchdog_timeout_s,
         safe_stop=cfg.station.safe_stop,
+        policy_action_hz=cfg.policy.action_hz,
+        chunk_hold_s=cfg.policy.chunk_hold_s,
+        chunk_decelerate_s=cfg.policy.chunk_decelerate_s,
+        chunk_timeout_s=cfg.policy.chunk_timeout_s,
     )
 
 
@@ -398,10 +407,40 @@ class StationService:
             open_driver = True
             arm_cfg = getattr(drv, "_arm_cfg", None)
             _, arm = self.cfg.primary_arm()
-            ready = np.asarray(arm.home, dtype=np.float64)
+            ready = np.asarray(arm.home, dtype=np.float64).reshape(-1)
+            if hasattr(drv, "describe"):
+                try:
+                    desc = drv.describe()
+                    if desc.joint_count != ready.size:
+                        ready = np.asarray(desc.home if desc.home is not None else ready, dtype=np.float64)
+                except Exception:  # noqa: BLE001 - description is advisory here
+                    pass
+            joint_count = int(ready.size)
             ready_center = resolve_ready_center(self.cfg, arm_cfg)
-            ctrl_cfg = control_config(self.cfg, arm_cfg)
-            controller = StationController(drv, ready, ready_center, ctrl_cfg, dry_run=self.dry_run)
+            ctrl_cfg = control_config(self.cfg, arm_cfg, joint_count)
+            embodiment = (self.cfg.robot.embodiment or "").strip()
+            if not embodiment and hasattr(drv, "describe"):
+                try:
+                    embodiment = drv.describe().id
+                except Exception:  # noqa: BLE001
+                    embodiment = ""
+            task = make_task(
+                embodiment,
+                joint_count=joint_count,
+                ready=ready,
+                ready_center=ready_center,
+                observation_schema=self.cfg.policy.observation_schema,
+                action_schema=self.cfg.policy.action_schema,
+            )
+            controller = StationController(
+                drv,
+                ready,
+                ready_center,
+                ctrl_cfg,
+                dry_run=self.dry_run,
+                task=task,
+                action_schema=self.cfg.policy.action_schema,
+            )
 
             link = None
             platform_error = ""
@@ -453,8 +492,8 @@ class StationService:
                 self._exit_code = 0
                 self._start_error = ""
                 self._stop_event = threading.Event()
-                self._q = np.zeros(7, dtype=np.float64)
-                self._dq = np.zeros(7, dtype=np.float64)
+                self._q = np.zeros(joint_count, dtype=np.float64)
+                self._dq = np.zeros(joint_count, dtype=np.float64)
                 self._target = ready.copy()
                 self._started = True
                 if autostart:

@@ -24,7 +24,9 @@ __all__ = [
     "builtin_embodiments",
     "generic_embodiment",
     "get_embodiment",
+    "SO101_JOINT_SPECS",
     "litearm_pingpong_embodiment",
+    "so101_embodiment",
     "register_embodiment",
     "resolve_embodiment",
     "unregister_embodiment",
@@ -195,6 +197,17 @@ LITEARM_JOINT_SPECS: tuple[JointSpec, ...] = (
 LITEARM_GRIPPER = GripperSpec("gripper", dof=1, lower=0.0, upper=0.0425, unit="m")
 LITEARM_CAMERA_ROLES = ("overhead", "wrist", "top")
 
+# SO-101 6-DOF follower arm (5 revolute joints + gripper), simulated vendor #2.
+SO101_JOINT_SPECS: tuple[JointSpec, ...] = (
+    JointSpec("shoulder_pan", -1.9, 1.9, velocity=1.0, torque=20.0),
+    JointSpec("shoulder_lift", -1.75, 1.75, velocity=1.0, torque=20.0),
+    JointSpec("elbow_flex", -1.7, 1.7, velocity=1.0, torque=16.0),
+    JointSpec("wrist_flex", -1.75, 1.75, velocity=1.0, torque=8.0),
+    JointSpec("wrist_roll", -2.8, 2.8, velocity=1.0, torque=8.0),
+    JointSpec("gripper", 0.0, 1.0, velocity=1.0, torque=5.0),
+)
+SO101_CAMERA_ROLES = ("wrist", "overhead")
+
 
 def _apply_runtime_limits(
     joints: Sequence[JointSpec],
@@ -227,6 +240,25 @@ def litearm_pingpong_embodiment(
         has_mobile_base=False,
         action_spaces=("joint",),
         camera_roles=LITEARM_CAMERA_ROLES,
+        home=None if home is None else tuple(home),
+    )
+
+
+def so101_embodiment(
+    *,
+    home: Sequence[float] | None = None,
+    max_velocity: float | None = None,
+) -> EmbodimentDescription:
+    """Second vendor: 6-DOF SO-101 follower arm (5 arm joints + gripper)."""
+    return EmbodimentDescription(
+        id="so101",
+        display_name="SO-101 6-DOF follower arm",
+        joints=_apply_runtime_limits(SO101_JOINT_SPECS, max_velocity=max_velocity),
+        grippers=(),
+        arm_count=1,
+        has_mobile_base=False,
+        action_spaces=("joint",),
+        camera_roles=SO101_CAMERA_ROLES,
         home=None if home is None else tuple(home),
     )
 
@@ -266,11 +298,13 @@ _EMBODIMENTS: dict[str, EmbodimentDescription] = {
     "generic-7dof": generic_embodiment(),
     "fake-7dof": generic_embodiment("fake-7dof"),
     "litearm-pingpong": litearm_pingpong_embodiment(),
+    "so101": so101_embodiment(),
 }
 
 _ALIASES: dict[str, str] = {
     "litearm": "litearm-pingpong",
     "fake": "fake-7dof",
+    "so101-sim": "so101",
 }
 
 
@@ -293,6 +327,8 @@ def unregister_embodiment(embodiment_id: str) -> None:
         _EMBODIMENTS["litearm-pingpong"] = litearm_pingpong_embodiment()
     elif embodiment_id == "fake-7dof":
         _EMBODIMENTS["fake-7dof"] = generic_embodiment("fake-7dof")
+    elif embodiment_id == "so101":
+        _EMBODIMENTS["so101"] = so101_embodiment()
     elif embodiment_id == "generic-7dof":
         _EMBODIMENTS["generic-7dof"] = generic_embodiment()
 
@@ -330,6 +366,8 @@ def resolve_embodiment(
     canonical = _ALIASES.get(key, key)
     if canonical == "litearm-pingpong":
         return litearm_pingpong_embodiment(home=home, max_velocity=max_velocity)
+    if canonical == "so101":
+        return so101_embodiment(home=home, max_velocity=max_velocity)
     if canonical in _EMBODIMENTS:
         base = _EMBODIMENTS[canonical]
         joints = _apply_runtime_limits(base.joints, max_velocity=max_velocity)
