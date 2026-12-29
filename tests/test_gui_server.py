@@ -235,18 +235,64 @@ class ServerTest(unittest.TestCase):
         self.assertTrue(Path(state_export.json()["path"]).exists())
 
     def test_camera_mjpeg_stream(self) -> None:
+        import asyncio
+
         fake = FakeCamera(name="overhead")
-        with patch("litearm_station.cameras.create_camera", lambda name, cfg: fake):
-            with self.http.stream("GET", "/api/camera/overhead/mjpeg") as resp:
-                self.assertEqual(resp.status_code, 200)
-                self.assertIn("multipart/x-mixed-replace", resp.headers["content-type"])
-                chunk = b""
-                for part in resp.iter_bytes():
-                    chunk += part
-                    if b"\xff\xd8" in chunk:
+
+        async def first_chunk():
+            started = {}
+            chunks = []
+
+            async def receive():
+                await asyncio.Event().wait()
+
+            async def send(message):
+                if message["type"] == "http.response.start":
+                    started["status"] = message["status"]
+                    started["headers"] = dict(message.get("headers", []))
+                elif message["type"] == "http.response.body" and message.get("body"):
+                    chunks.append(message["body"])
+
+            path = "/api/camera/overhead/mjpeg"
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": path,
+                "raw_path": path.encode(),
+                "query_string": b"",
+                "root_path": "",
+                "headers": [(b"host", b"127.0.0.1:8765")],
+                "client": ("127.0.0.1", 12345),
+                "server": ("127.0.0.1", 8765),
+            }
+            task = asyncio.create_task(self.app(scope, receive, send))
+            try:
+                for _ in range(200):
+                    if chunks:
                         break
-                self.assertIn(b"Content-Type: image/jpeg", chunk)
-                self.assertIn(b"\xff\xd8", chunk)
+                    await asyncio.sleep(0.01)
+            finally:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:  # noqa: BLE001 - the stream is cancelled after one frame
+                    pass
+            return started.get("status", 0), started.get("headers", {}), b"".join(chunks)
+
+        with patch(
+            "litearm_station.cameras.manager.create_camera",
+            lambda name, cfg, driver=None: fake,
+        ):
+            status, headers, chunk = asyncio.run(first_chunk())
+        self.assertEqual(status, 200)
+        self.assertIn(b"multipart/x-mixed-replace", headers.get(b"content-type", b""))
+        self.assertIn(b"Content-Type: image/jpeg", chunk)
+        self.assertIn(b"\xff\xd8", chunk)
         self.assertFalse(fake.opened)
         missing = self.http.get("/api/camera/nope/mjpeg")
         self.assertEqual(missing.status_code, 404)
