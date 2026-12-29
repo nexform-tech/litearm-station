@@ -1,33 +1,41 @@
-"""Camera type registry: built-in sources plus ``litearm_station.cameras`` plugin entry points."""
+"""Camera type registry: built-in sources plus statically referenced driver camera types."""
 
 from __future__ import annotations
 
-from importlib import metadata
+import importlib
+import importlib.util
+import sys
 from typing import Any, Callable
 
 from ..discovery import discover_cameras
 from .base import CameraError, CameraSource, FakeCamera, V4l2Camera
 
-ENTRY_POINT_GROUP = "litearm_station.cameras"
 BUILTIN_CAMERA_TYPES = ("fake", "v4l2")
 
+# Camera type -> "python.module:attribute".  Mirrors DRIVER_PLUGIN_REGISTRY in
+# litearm_station.drivers: static references instead of entry-point discovery.
+CAMERA_PLUGIN_REGISTRY: dict[str, str] = {
+    "mujoco": "litearm_driver_litearm_mujoco.cameras:create_mujoco_camera",
+}
 
-def _camera_entry_points() -> dict[str, Any]:
-    found: dict[str, Any] = {}
+
+def _module_available(module_name: str) -> bool:
+    top = module_name.split(".", 1)[0]
+    if top in sys.modules:
+        return True
     try:
-        eps = metadata.entry_points()
-        selected = eps.select(group=ENTRY_POINT_GROUP) if hasattr(eps, "select") else eps.get(ENTRY_POINT_GROUP, [])
-    except Exception:  # noqa: BLE001
-        return found
-    for ep in selected:
-        if ep.name not in found:
-            found[ep.name] = ep
-    return found
+        return importlib.util.find_spec(top) is not None
+    except (ImportError, ValueError):
+        return False
 
 
-def available_camera_types() -> list[str]:
-    """Camera type names from built-ins and installed ``litearm_station.cameras`` plugins."""
-    names = set(BUILTIN_CAMERA_TYPES) | set(_camera_entry_points())
+def available_camera_types(registry: dict[str, str] | None = None) -> list[str]:
+    """Camera type names from built-ins plus importable registered driver packages."""
+    active = CAMERA_PLUGIN_REGISTRY if registry is None else registry
+    names = set(BUILTIN_CAMERA_TYPES)
+    for kind, target in active.items():
+        if _module_available(target.partition(":")[0]):
+            names.add(kind)
     return sorted(names)
 
 
@@ -52,19 +60,21 @@ def _create_builtin(name: str, kind: str, camera_cfg: Any) -> CameraSource:
 
 
 def create_camera(name: str, camera_cfg: Any, driver: Any = None) -> CameraSource:
-    """Create a camera source by configured ``type`` (built-in or plugin entry point)."""
+    """Create a camera source by configured ``type`` (built-in or registered driver package)."""
     kind = getattr(camera_cfg, "type", "") or ""
     if kind in ("", *BUILTIN_CAMERA_TYPES):
         return _create_builtin(name, kind, camera_cfg)
-    ep = _camera_entry_points().get(kind)
-    if ep is None:
+    target = CAMERA_PLUGIN_REGISTRY.get(kind)
+    if target is None:
         available = ", ".join(available_camera_types()) or "none"
         raise CameraError(
             f"camera {name}: unknown type {kind!r}; available camera types: {available}. "
-            f"Install the hardware driver plugin that provides camera type {kind!r}."
+            f"Install the hardware driver package that provides camera type {kind!r}."
         )
+    module_name, _, attr = target.partition(":")
     try:
-        factory: Callable[..., CameraSource] = ep.load()
+        module = importlib.import_module(module_name)
+        factory: Callable[..., CameraSource] = getattr(module, attr)
     except Exception as exc:  # noqa: BLE001
         raise CameraError(f"camera {name}: failed to load camera type {kind!r}: {exc}") from exc
     try:
@@ -79,7 +89,7 @@ def create_camera(name: str, camera_cfg: Any, driver: Any = None) -> CameraSourc
 
 __all__ = [
     "BUILTIN_CAMERA_TYPES",
-    "ENTRY_POINT_GROUP",
+    "CAMERA_PLUGIN_REGISTRY",
     "available_camera_types",
     "create_camera",
 ]

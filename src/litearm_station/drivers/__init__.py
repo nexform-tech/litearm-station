@@ -1,21 +1,28 @@
-"""Driver registry, built-in ``fake`` driver, and entry-point plugin loading (B13).
+"""Driver registry: built-in ``fake`` driver plus statically referenced hardware drivers.
 
-Only ``fake`` (no hardware, tests/setup) is built in.  Vendor drivers are separate
-packages installed on demand that register an entry point in the
-``litearm_station.drivers`` group, e.g. ``litearm-driver-litearm`` (``litearm``)
-or ``litearm-driver-so101`` (``so101``).  Legacy ``station.yaml`` files without
-``driver.plugin`` keep their old meaning (``driver.mode=fake`` -> ``fake``,
-otherwise plugin ``litearm``).
+Only ``fake`` (no hardware, tests/setup) ships in the core package.  Hardware drivers
+live in this repository's ``packages/`` monorepo as separate distributions and are
+referenced by a static module registry (no entry-point metadata lookup), mirroring
+how ``litearm-studio`` statically imports its ``sdk/`` packages:
 
-An entry point's value is a factory callable ``factory(ctx: DriverContext) ->
-RobotDriver`` (a ``RobotDriver`` subclass is also accepted and instantiated with the
-plugin options).
+* ``litearm`` -> ``litearm_driver_litearm:create`` (real LiteArm arm)
+* ``mujoco``  -> ``litearm_driver_litearm_mujoco:create`` (simulation/demo)
+* ``so101``   -> ``litearm_driver_so101:create`` (SO-101)
+
+Each target is a factory callable ``factory(ctx: DriverContext) -> RobotDriver``
+(a ``RobotDriver`` subclass is also accepted and instantiated with the plugin
+options).  Modules are imported lazily when that driver is selected, so the core
+package still works when an optional driver distribution is not installed.
+Legacy ``station.yaml`` files without ``driver.plugin`` keep their old meaning
+(``driver.mode=fake`` -> ``fake``, otherwise plugin ``litearm``).
 """
 
 from __future__ import annotations
 
-import importlib.metadata as importlib_metadata
+import importlib
+import importlib.util
 import inspect
+import sys
 from typing import Any, Callable, Mapping
 
 import numpy as np
@@ -28,19 +35,24 @@ __all__ = [
     "ActuatorSpec",
     "ArmDriver",
     "BUILTIN_DRIVER_PLUGINS",
+    "DRIVER_PLUGIN_REGISTRY",
     "DriverContext",
     "DriverError",
     "DriverPluginError",
-    "ENTRY_POINT_GROUP",
     "FakeArmDriver",
     "RobotDriver",
     "create_driver",
     "discover_driver_plugins",
-    "driver_entry_points",
     "load_driver_plugin_factory",
 ]
 
-ENTRY_POINT_GROUP = "litearm_station.drivers"
+# Plugin name -> "python.module:attribute".  Keep this mapping static: it is the
+# single source of truth for which hardware drivers the station can import.
+DRIVER_PLUGIN_REGISTRY: dict[str, str] = {
+    "litearm": "litearm_driver_litearm:create",
+    "mujoco": "litearm_driver_litearm_mujoco:create",
+    "so101": "litearm_driver_so101:create",
+}
 
 _FAKE_OPTION_KEYS = {
     "max_joint_speed",
@@ -74,58 +86,74 @@ _BUILTIN_FACTORIES: dict[str, Callable[[DriverContext], RobotDriver]] = {
 }
 
 
-def driver_entry_points(group: str = ENTRY_POINT_GROUP) -> list[Any]:
-    """Returns raw entry points for a group (monkeypatchable in tests)."""
-    eps = importlib_metadata.entry_points()
-    if hasattr(eps, "select"):
-        return list(eps.select(group=group))
-    return list(eps.get(group, ()))  # pragma: no cover - Python < 3.10 fallback
+def _module_available(module_name: str) -> bool:
+    """Whether ``module_name`` can be imported without importing its parent package."""
+    top = module_name.split(".", 1)[0]
+    if top in sys.modules:
+        return True
+    try:
+        return importlib.util.find_spec(top) is not None
+    except (ImportError, ValueError):
+        return False
 
 
-def discover_driver_plugins(group: str = ENTRY_POINT_GROUP) -> dict[str, str]:
+def _install_hint(name: str, target: str | None) -> str:
+    if not target:
+        return ""
+    module_name = target.partition(":")[0]
+    distribution = module_name.replace("_", "-")
+    return f" (install the driver package: pip install -e packages/{distribution})"
+
+
+def discover_driver_plugins(registry: Mapping[str, str] | None = None) -> dict[str, str]:
     """Lists available plugins without importing them: name -> source description."""
     found: dict[str, str] = {name: "builtin" for name in BUILTIN_DRIVER_PLUGINS}
-    for ep in driver_entry_points(group):
-        name = getattr(ep, "name", None)
+    active = DRIVER_PLUGIN_REGISTRY if registry is None else registry
+    for name, target in active.items():
         if not isinstance(name, str) or not name or name in found:
-            # Built-in names are reserved and cannot be overridden by installed packages.
+            # Built-in names are reserved and cannot be overridden by registered modules.
             continue
-        found[name] = f"entry-point:{getattr(ep, 'value', '?')}"
+        module_name = target.partition(":")[0]
+        if _module_available(module_name):
+            found[name] = f"module:{target}"
     return found
 
 
 def load_driver_plugin_factory(
-    name: str, group: str = ENTRY_POINT_GROUP
+    name: str, registry: Mapping[str, str] | None = None
 ) -> Callable[[DriverContext], RobotDriver]:
-    """Loads an external driver factory from the ``litearm_station.drivers`` group."""
-    entry_point = None
-    for ep in driver_entry_points(group):
-        if getattr(ep, "name", None) == name:
-            entry_point = ep
-            break
-    if entry_point is None:
-        available = ", ".join(sorted(discover_driver_plugins(group)))
-        hint = {
-            "litearm": " (install the LiteArm driver plugin: pip install litearm-driver-litearm)",
-            "so101": " (install the SO-101 driver plugin: pip install litearm-driver-so101)",
-        }.get(name, "")
+    """Loads a hardware driver factory by its static registry name."""
+    active = DRIVER_PLUGIN_REGISTRY if registry is None else registry
+    target = active.get(name)
+    if target is None:
+        available = ", ".join(sorted(discover_driver_plugins(active)))
+        hint = _install_hint(name, DRIVER_PLUGIN_REGISTRY.get(name))
         raise DriverPluginError(
             f"unknown driver plugin {name!r}{hint}; available plugins: {available or 'none'}"
         )
+    module_name, _, attr = target.partition(":")
+    if not module_name or not attr:
+        raise DriverPluginError(f"invalid driver plugin target {target!r} for {name!r}")
     try:
-        loaded = entry_point.load()
+        module = importlib.import_module(module_name)
     except ImportError as exc:
         raise DriverPluginError(
             f"driver plugin {name!r} is missing a dependency: {exc}"
+            f"{_install_hint(name, target)}"
         ) from exc
     except Exception as exc:  # noqa: BLE001 - loading third-party code can fail any way
         raise DriverPluginError(f"failed to load driver plugin {name!r}: {exc}") from exc
+    if not hasattr(module, attr):
+        raise DriverPluginError(
+            f"driver plugin {name!r} target {target!r} has no attribute {attr!r}"
+        )
+    loaded = getattr(module, attr)
 
     if isinstance(loaded, type) and issubclass(loaded, RobotDriver):
         return _class_factory(name, loaded)
     if not callable(loaded):
         raise DriverPluginError(
-            f"driver plugin {name!r} entry point is not callable: {loaded!r}"
+            f"driver plugin {name!r} target is not callable: {loaded!r}"
         )
     return loaded
 
@@ -162,8 +190,8 @@ def create_driver(cfg, *, read_only: bool = False, plugin: str | None = None) ->
     """Create the driver selected by ``cfg.driver.plugin`` or legacy ``mode``.
 
     ``plugin`` overrides the configured plugin name.  The only built-in plugin is
-    ``fake``; vendor driver plugins (``litearm``, ``so101``, ...) are resolved
-    from the ``litearm_station.drivers`` entry point group.
+    ``fake``; hardware driver packages (``litearm``, ``mujoco``, ``so101``, ...) are
+    resolved through the static ``DRIVER_PLUGIN_REGISTRY`` and imported lazily.
     """
     name = (plugin or "").strip() or resolve_driver_plugin(cfg.driver)
     if name in _BUILTIN_FACTORIES:

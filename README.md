@@ -1,30 +1,53 @@
-# litearm-station（LiteArm 客户端上位机核心）
+# litearm-station（LiteArm 客户端上位机：单仓）
 
 `litearm` 命令行与本地 GUI daemon：配置向导、设备注册、在线心跳、单控制者租约、
 `robot run/up/down/log/report`，推理经官方 `dreamlabs-client` → `inference/` 兼容链路。
 客户端核心是通用的：只按模型 `embodiment_config` 的 `state.<part>` / `video.<role>` /
 `action.<part>` 收发数据，直接消费关节/执行器目标（模型侧负责动作后处理与 `last_action`）；
-硬件能力由独立硬件驱动插件提供，不存在任务级插件或动作适配器。
+硬件能力由本仓 `packages/` 下的独立驱动包提供，不存在任务级插件或动作适配器。
+
+## 仓库结构（单仓 + SDK submodule，参考 `litearm-studio`）
+
+```text
+litearm-station/
+├── src/litearm_station/          # 客户端核心（静态注册驱动/相机，不依赖具体驱动包）
+├── packages/                     # 硬件驱动包 monorepo（各自独立 pyproject/wheel）
+│   ├── litearm-driver-litearm/           # 真机驱动
+│   ├── litearm-driver-litearm-mujoco/    # 仿真驱动 + mujoco 相机 + 场景资产
+│   └── litearm-driver-so101/
+├── sdk/                          # git submodule（钉住 commit）
+│   ├── litearm-python/           # LiteArm SDK（nexform-tech/litearm-python）
+│   └── litegrip-python/          # LiteGrip SDK（nexform-tech/litegrip-python）
+├── ui/                           # 前端
+├── tests/                        # 核心测试
+├── Makefile                      # make sdk / install / drivers / test / gates
+└── scripts/check_delivery_gates.sh
+```
+
+引用方式与 `litearm-studio` 一致：驱动/SDK 都是仓内源码包，按需 `pip install`
+后静态 `import`，不使用 entry point 元数据发现；核心对驱动只保留惰性静态注册表。
 
 ## 安装
 
 ```bash
 cd litearm-station
+git submodule update --init --recursive     # 拉取 sdk/litearm-python + sdk/litegrip-python
 python3 -m pip install -e .                 # 核心 wheel（UI 构建产物随包分发）
 python3 -m pip install -e ".[gui]"          # FastAPI + uvicorn（本地 GUI daemon）
 python3 -m pip install -e ".[live]"         # av / websockets / opencv / dreamlabs-client
+make sdk PY=python3                         # 安装 sdk/ 下的 LiteArm SDK / LiteGrip SDK
 ```
 
-硬件驱动插件单独从 `litearm-plugins/` 安装（不在核心 wheel 内）：
+硬件驱动包在同一个仓库的 `packages/` 下，按需安装（不在核心 wheel 内）：
 
 ```bash
-python3 -m pip install -e "/path/to/litearm-plugins/litearm-driver-litearm-mujoco"    # 仿真（独立插件）
-python3 -m pip install -e "/path/to/litearm-plugins/litearm-driver-litearm[real]"    # 真机（客户自装 LiteArm SDK）
-python3 -m pip install -e "/path/to/litearm-plugins/litearm-driver-so101"
+python3 -m pip install -e packages/litearm-driver-litearm-mujoco    # 仿真驱动 + mujoco 相机
+python3 -m pip install -e "packages/litearm-driver-litearm[real]"    # 真机驱动（SDK 来自 make sdk）
+python3 -m pip install -e packages/litearm-driver-so101
 ```
 
-未安装对应驱动插件或相机插件时，`litearm` / `litearm doctor` / Start 预检会在本地报错并提示安装；
-不自动下载或安装任何插件。核心不依赖 MuJoCo、LiteArm SDK、权重或研究仓库路径。
+未安装对应驱动包时，`litearm` / `litearm doctor` / Start 预检会在本地报错并提示安装；
+不自动下载或安装任何驱动包。核心不依赖 MuJoCo、LiteArm SDK、权重或研究仓库路径。
 
 ## 文件
 
@@ -75,11 +98,11 @@ litearm robot report [TRACE]
 
 ## 相机注册表
 
-- 核心内置 `fake` / `v4l2` 相机源；其他相机类型（如 `mujoco`）由驱动插件通过
-  `litearm_station.cameras` entry point 注册（`litearm-driver-litearm-mujoco` 注册
-  `mujoco = litearm_driver_litearm_mujoco.cameras:create_mujoco_camera`）；
+- 核心内置 `fake` / `v4l2` 相机源；其他相机类型（如 `mujoco`）由驱动包静态注册在
+  `litearm_station.cameras.CAMERA_PLUGIN_REGISTRY`
+  （`mujoco` -> `litearm_driver_litearm_mujoco.cameras:create_mujoco_camera`）；
 - `station.yaml` 中相机按通用 `type` 字符串声明；`litearm doctor` 与 Start 前预检会校验
-  `type` 是否已注册，缺失时报错并提示安装对应插件；
+  `type` 是否已注册，缺失时报错并提示安装对应驱动包；
 - `CameraManager` 按 role 取帧/缓存/新鲜度/后台采集，供模型 `video.<role>` 与 Live View 使用。
 
 ## 策略切换与安全
@@ -106,6 +129,8 @@ litearm gui --fake-driver --no-open --http-port 8765
 ## 测试
 
 ```bash
-PYTHONPATH=src python3 -m unittest discover -s tests -v
+make gates                                       # 合并后的交付门禁
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python3 -m unittest discover -s tests -v
+python3 -m pytest -q packages                    # 驱动包测试（先装 packages/）
 cd ui && pnpm test
 ```

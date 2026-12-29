@@ -228,7 +228,7 @@ class CameraConfig:
     role: str = "overhead"
     # "" auto-detects from device (V4L2 when a device exists, else fake); explicit
     # "v4l2"/"fake" select a built-in source; any other name resolves a driver
-    # plugin registered in the ``litearm_station.cameras`` entry-point group.
+    # type provided by a registered driver package (see ``litearm_station.cameras``).
     type: str = ""
     width: int = 640
     height: int = 480
@@ -294,8 +294,8 @@ class DriverConfig:
     mode: str = "real"
     # Simulation drivers may pace to wall-clock time (needed for Live View).
     realtime: bool = False
-    # Driver plugin name: built-in ``fake`` or an installed ``litearm_station.drivers``
-    # entry point (e.g. ``litearm`` from litearm-driver-litearm).  Empty keeps legacy
+    # Driver plugin name: built-in ``fake`` or a statically registered driver package
+    # (e.g. ``litearm`` from packages/litearm-driver-litearm).  Empty keeps legacy
     # mode selection (fake -> fake, otherwise the litearm driver plugin).
     plugin: str = ""
     # Plugin-specific options; built-in drivers merge them over legacy fields.

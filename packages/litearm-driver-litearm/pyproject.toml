@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "litearm-driver-litearm"
+version = "0.1.0"
+description = "LiteArm real-hardware driver plugin (optional gripper) for litearm-station"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24", "PyYAML>=6", "litearm-station>=0.1.0,<0.2.0"]
+
+[project.optional-dependencies]
+real = ["pyserial>=3.5"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+litearm_driver_litearm = [
+  "assets/litearm_full/robot.yaml",
+  "assets/litearm_full/urdf/*",
+]

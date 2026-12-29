@@ -45,8 +45,8 @@ class DriverPluginError(DriverError):
 class DriverContext:
     """Everything a driver plugin factory needs to build a driver.
 
-    Entry points in the ``litearm_station.drivers`` group must point to a
-    callable ``factory(ctx: DriverContext) -> RobotDriver``.  ``options`` is the
+    Registered driver targets (see ``litearm_station.drivers.DRIVER_PLUGIN_REGISTRY``)
+    must point to a callable ``factory(ctx: DriverContext) -> RobotDriver``.  ``options`` is the
     ``driver.config`` mapping from ``station.yaml`` (for built-in drivers it is
     pre-filled with the legacy ``driver``/``arms``/``station`` values and then
     overridden by ``driver.config``).

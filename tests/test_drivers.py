@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -83,17 +85,11 @@ class _StubDriver(RobotDriver):
         self._torque_off = True
 
 
-class _FakeEntryPoint:
-    def __init__(self, name: str, target=None, error: Exception | None = None) -> None:
-        self.name = name
-        self.value = f"vendor_pkg:create_{name.replace('-', '_')}"
-        self._target = target
-        self._error = error
-
-    def load(self):
-        if self._error is not None:
-            raise self._error
-        return self._target
+def _fake_module(name: str, **attrs):
+    module = types.ModuleType(name)
+    for key, value in attrs.items():
+        setattr(module, key, value)
+    return module
 
 
 def _cfg(**driver_kwargs) -> StationConfig:
@@ -328,8 +324,11 @@ class PluginLoadingTest(unittest.TestCase):
             return _StubDriver(port=ctx.option("port", ""), read_only=ctx.read_only)
 
         cfg = _cfg(plugin="vendor-arm", config={"port": "/dev/ttyVendor"})
-        with mock.patch.object(
-            drivers_mod, "driver_entry_points", return_value=[_FakeEntryPoint("vendor-arm", factory)]
+        module = _fake_module("vendor_pkg", create=factory)
+        with mock.patch.dict(sys.modules, {"vendor_pkg": module}), mock.patch.object(
+            drivers_mod,
+            "DRIVER_PLUGIN_REGISTRY",
+            {"vendor-arm": "vendor_pkg:create"},
         ):
             driver = create_driver(cfg)
         self.assertIsInstance(driver, _StubDriver)
@@ -341,14 +340,17 @@ class PluginLoadingTest(unittest.TestCase):
         np.testing.assert_allclose(seen[0].home, cfg.arms["follower_l"].home)
         self.assertEqual(driver.describe().id, "vendor-arm")
 
-    def test_success_class_entry_point(self) -> None:
+    def test_success_class_target(self) -> None:
         class VendorDriver(_StubDriver):
             def __init__(self, *, port: str = "", read_only: bool = False) -> None:
                 super().__init__(port=port, read_only=read_only)
 
         cfg = _cfg(plugin="vendor-cls", config={"port": "/dev/ttyC"})
-        with mock.patch.object(
-            drivers_mod, "driver_entry_points", return_value=[_FakeEntryPoint("vendor-cls", VendorDriver)]
+        module = _fake_module("vendor_cls_pkg", create=VendorDriver)
+        with mock.patch.dict(sys.modules, {"vendor_cls_pkg": module}), mock.patch.object(
+            drivers_mod,
+            "DRIVER_PLUGIN_REGISTRY",
+            {"vendor-cls": "vendor_cls_pkg:create"},
         ):
             driver = create_driver(cfg, read_only=True)
         self.assertIsInstance(driver, VendorDriver)
@@ -357,17 +359,20 @@ class PluginLoadingTest(unittest.TestCase):
 
     def test_unknown_plugin_fails_with_available_list(self) -> None:
         cfg = _cfg(plugin="does-not-exist")
-        with mock.patch.object(drivers_mod, "driver_entry_points", return_value=[]):
+        with mock.patch.object(drivers_mod, "DRIVER_PLUGIN_REGISTRY", {}):
             with self.assertRaises(DriverPluginError) as ctx:
                 create_driver(cfg)
         message = str(ctx.exception)
         self.assertIn("does-not-exist", message)
         self.assertIn("fake", message)
 
-    def test_missing_dependency_on_entry_point_load(self) -> None:
-        ep = _FakeEntryPoint("vendor-sdk", error=ImportError("No module named 'vendor_sdk'"))
+    def test_missing_dependency_on_plugin_import(self) -> None:
         cfg = _cfg(plugin="vendor-sdk")
-        with mock.patch.object(drivers_mod, "driver_entry_points", return_value=[ep]):
+        with mock.patch.object(
+            drivers_mod,
+            "DRIVER_PLUGIN_REGISTRY",
+            {"vendor-sdk": "vendor_sdk:create"},
+        ):
             with self.assertRaises(DriverPluginError) as ctx:
                 create_driver(cfg)
         self.assertIn("vendor-sdk", str(ctx.exception))
@@ -379,8 +384,11 @@ class PluginLoadingTest(unittest.TestCase):
             raise ModuleNotFoundError("No module named 'xyz_vendor'")
 
         cfg = _cfg(plugin="vendor-import")
-        with mock.patch.object(
-            drivers_mod, "driver_entry_points", return_value=[_FakeEntryPoint("vendor-import", factory)]
+        module = _fake_module("vendor_import_pkg", create=factory)
+        with mock.patch.dict(sys.modules, {"vendor_import_pkg": module}), mock.patch.object(
+            drivers_mod,
+            "DRIVER_PLUGIN_REGISTRY",
+            {"vendor-import": "vendor_import_pkg:create"},
         ):
             with self.assertRaises(DriverPluginError) as ctx:
                 create_driver(cfg)
@@ -391,8 +399,11 @@ class PluginLoadingTest(unittest.TestCase):
             raise RuntimeError("boom")
 
         cfg = _cfg(plugin="vendor-boom")
-        with mock.patch.object(
-            drivers_mod, "driver_entry_points", return_value=[_FakeEntryPoint("vendor-boom", boom)]
+        module = _fake_module("vendor_boom_pkg", create=boom)
+        with mock.patch.dict(sys.modules, {"vendor_boom_pkg": module}), mock.patch.object(
+            drivers_mod,
+            "DRIVER_PLUGIN_REGISTRY",
+            {"vendor-boom": "vendor_boom_pkg:create"},
         ):
             with self.assertRaises(DriverPluginError) as ctx:
                 create_driver(cfg)
@@ -400,10 +411,11 @@ class PluginLoadingTest(unittest.TestCase):
         self.assertIn("boom", str(ctx.exception))
 
         cfg2 = _cfg(plugin="vendor-wrong")
-        with mock.patch.object(
+        wrong = _fake_module("vendor_wrong_pkg", create=lambda ctx: object())
+        with mock.patch.dict(sys.modules, {"vendor_wrong_pkg": wrong}), mock.patch.object(
             drivers_mod,
-            "driver_entry_points",
-            return_value=[_FakeEntryPoint("vendor-wrong", lambda ctx: object())],
+            "DRIVER_PLUGIN_REGISTRY",
+            {"vendor-wrong": "vendor_wrong_pkg:create"},
         ):
             with self.assertRaises(DriverPluginError) as ctx:
                 create_driver(cfg2)
@@ -414,30 +426,36 @@ class PluginLoadingTest(unittest.TestCase):
             return _StubDriver(read_only=False)
 
         cfg = _cfg(plugin="vendor-writable")
-        with mock.patch.object(
+        module = _fake_module("vendor_writable_pkg", create=factory)
+        with mock.patch.dict(sys.modules, {"vendor_writable_pkg": module}), mock.patch.object(
             drivers_mod,
-            "driver_entry_points",
-            return_value=[_FakeEntryPoint("vendor-writable", factory)],
+            "DRIVER_PLUGIN_REGISTRY",
+            {"vendor-writable": "vendor_writable_pkg:create"},
         ):
             with self.assertRaises(DriverPluginError) as ctx:
                 create_driver(cfg, read_only=True)
         self.assertIn("read-only", str(ctx.exception))
 
-    def test_builtin_names_cannot_be_overridden_by_entry_point(self) -> None:
-        ep = _FakeEntryPoint("fake", lambda ctx: _StubDriver())
-        with mock.patch.object(drivers_mod, "driver_entry_points", return_value=[ep]):
+    def test_builtin_names_cannot_be_overridden_by_registry(self) -> None:
+        module = _fake_module("vendor_override_pkg", create=lambda ctx: _StubDriver())
+        with mock.patch.dict(sys.modules, {"vendor_override_pkg": module}), mock.patch.object(
+            drivers_mod,
+            "DRIVER_PLUGIN_REGISTRY",
+            {"fake": "vendor_override_pkg:create"},
+        ):
             plugins = discover_driver_plugins()
             self.assertEqual(plugins["fake"], "builtin")
             self.assertIn("fake", plugins)
             driver = create_driver(_cfg(mode="fake"))
             self.assertIsInstance(driver, FakeArmDriver)
 
-    def test_entry_point_not_callable(self) -> None:
+    def test_registered_target_not_callable(self) -> None:
         cfg = _cfg(plugin="vendor-noncallable")
-        with mock.patch.object(
+        module = _fake_module("vendor_noncallable_pkg", create=42)
+        with mock.patch.dict(sys.modules, {"vendor_noncallable_pkg": module}), mock.patch.object(
             drivers_mod,
-            "driver_entry_points",
-            return_value=[_FakeEntryPoint("vendor-noncallable", 42)],
+            "DRIVER_PLUGIN_REGISTRY",
+            {"vendor-noncallable": "vendor_noncallable_pkg:create"},
         ):
             with self.assertRaises(DriverPluginError) as ctx:
                 create_driver(cfg)
@@ -448,13 +466,28 @@ class PluginLoadingTest(unittest.TestCase):
             raise DriverError("device not connected")
 
         cfg = _cfg(plugin="vendor-hw")
-        with mock.patch.object(
-            drivers_mod, "driver_entry_points", return_value=[_FakeEntryPoint("vendor-hw", factory)]
+        module = _fake_module("vendor_hw_pkg", create=factory)
+        with mock.patch.dict(sys.modules, {"vendor_hw_pkg": module}), mock.patch.object(
+            drivers_mod,
+            "DRIVER_PLUGIN_REGISTRY",
+            {"vendor-hw": "vendor_hw_pkg:create"},
         ):
             with self.assertRaises(DriverError) as ctx:
                 create_driver(cfg)
         self.assertNotIsInstance(ctx.exception, DriverPluginError)
         self.assertIn("device not connected", str(ctx.exception))
+
+    def test_discover_lists_only_importable_registered_plugins(self) -> None:
+        module = _fake_module("vendor_listed_pkg", create=lambda ctx: _StubDriver())
+        with mock.patch.dict(sys.modules, {"vendor_listed_pkg": module}), mock.patch.object(
+            drivers_mod,
+            "DRIVER_PLUGIN_REGISTRY",
+            {"vendor-listed": "vendor_listed_pkg:create", "vendor-missing": "vendor_missing_pkg:create"},
+        ):
+            plugins = discover_driver_plugins()
+        self.assertEqual(plugins["fake"], "builtin")
+        self.assertEqual(plugins["vendor-listed"], "module:vendor_listed_pkg:create")
+        self.assertNotIn("vendor-missing", plugins)
 
 
 if __name__ == "__main__":

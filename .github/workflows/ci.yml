@@ -24,7 +24,7 @@ jobs:
       - name: Check delivery gates
         run: bash scripts/check_delivery_gates.sh
 
-  test:
+  core:
     name: core tests (python ${{ matrix.python-version }})
     runs-on: ubuntu-22.04
     timeout-minutes: 15
@@ -39,16 +39,60 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      # Clean core-only install: no hardware driver plugins, no MuJoCo, no SDK.
+      # Clean core-only install: no hardware driver packages, no MuJoCo, no SDK.
       - name: Install core with test extras
         run: python -m pip install ".[test,gui]"
 
       - name: Test core
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python -m pytest -q -p no:cacheprovider
+        run: python -m pytest -q -p no:cacheprovider tests
 
       - name: CLI smoke
         run: |
           litearm --help >/dev/null
           litearm-station-daemon --help >/dev/null
+
+  drivers:
+    name: driver packages (python 3.12)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      # SDKs are the repo's submodules (sdk/), pinned by commit — same source as `make sdk`.
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install core + driver packages
+        run: |
+          python -m pip install ".[test,gui]"
+          python -m pip install -e packages/litearm-driver-litearm \
+            -e packages/litearm-driver-litearm-mujoco \
+            -e packages/litearm-driver-so101
+          python -m pip install ./sdk/litearm-python ./sdk/litegrip-python
+
+      - name: Test driver packages
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python -m pytest -q -p no:cacheprovider packages
+
+      - name: Static driver/camera registry discovery
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python - <<'PY'
+          from litearm_station.cameras import available_camera_types
+          from litearm_station.drivers import discover_driver_plugins
+
+          drivers = discover_driver_plugins()
+          for name in ("fake", "litearm", "mujoco", "so101"):
+              assert name in drivers, (name, drivers)
+          cameras = available_camera_types()
+          assert "mujoco" in cameras, cameras
+          print("drivers", sorted(drivers))
+          print("camera_types", cameras)
+          PY
