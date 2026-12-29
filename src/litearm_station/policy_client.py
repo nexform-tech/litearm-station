@@ -12,14 +12,14 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 
 from . import settings as _settings
 from .station.safety import SafetyError
 from .station.tasks import (
-    default_embodiment_config,
+    legacy_embodiment_config,
     parse_action_spans,
     parse_state_spans,
     validate_state_spans,
@@ -151,29 +151,38 @@ class EmbodimentSpec:
         return [name for name, _, _ in self.state_spans]
 
 
-class RemoteEmbodimentPolicy:
-    """``state vector -> action chunk`` over DreamAPI via ``dreamlabs-client``.
+class ContractSession:
+    """DreamAPI contract session: ``observation -> action chunk`` via ``dreamlabs-client``.
 
-    The flat observation vector matches the ``embodiment_config.state`` part order;
-    the returned action chunk is ``[H, joint_count]`` assembled from the model's
-    ``action`` parts.
+    Responsibilities are deliberately narrow: resolve the model record and its
+    ``embodiment_config``, validate it against the station's actuators/cameras,
+    send ``state.<part>`` observations plus ``video.<role>`` frames, and assemble
+    the returned ``action.<part>`` chunk of width ``action_width``.  It performs no
+    dimension truncation: a width mismatch is a fatal protocol error.
     """
 
     def __init__(
         self,
         cfg: _settings.Settings,
         ready: np.ndarray,
-        ready_center: np.ndarray,
+        ready_center: np.ndarray | None = None,
         *,
         embodiment_config: Mapping[str, Any] | None = None,
         observation_schema: Mapping[str, Any] | None = None,
         action_schema: Mapping[str, Any] | None = None,
         action_hz: float | None = None,
         prompt: str = "",
+        actuation_spec: Sequence[Any] | None = None,
+        action_width: int | None = None,
+        expected_embodiment: str | None = None,
+        camera_manager: Any = None,
+        video_max_age_s: float | None = None,
     ) -> None:
         self.cfg = cfg
         self.ready = np.asarray(ready, dtype=np.float64).reshape(-1)
-        self.ready_center = np.asarray(ready_center, dtype=np.float64).reshape(3)
+        self.ready_center = (
+            np.asarray(ready_center if ready_center is not None else [0.0, 0.0, 0.0], dtype=np.float64).reshape(3)
+        )
         self._fallback_config = dict(embodiment_config) if isinstance(embodiment_config, Mapping) else None
         self._observation_schema = observation_schema
         self._action_schema = action_schema
@@ -185,6 +194,17 @@ class RemoteEmbodimentPolicy:
         self._dream = None
         self._frame_ts: float | None = None
         self._closed = False
+        self.actuation_spec = tuple(actuation_spec) if actuation_spec else None
+        self._expected_action_width = (
+            int(action_width)
+            if action_width is not None
+            else (len(self.actuation_spec) if self.actuation_spec else len(self.ready))
+        )
+        self.expected_embodiment = (expected_embodiment or "").strip() or None
+        self.camera_manager = camera_manager
+        self.video_max_age_s = video_max_age_s
+        self.model_record: Any = None
+        self.video_missing_roles: list[str] = []
 
     @property
     def dream_client(self):
@@ -222,8 +242,16 @@ class RemoteEmbodimentPolicy:
     def _legacy_config(self) -> dict[str, Any]:
         if self._fallback_config is not None:
             return self._fallback_config
-        return default_embodiment_config(
-            self._observation_schema, self._action_schema, int(self.ready.shape[0])
+        joints = None
+        if self.actuation_spec:
+            joints = sum(
+                1 for a in self.actuation_spec if getattr(a, "kind", "joint") == "joint"
+            )
+        return legacy_embodiment_config(
+            self._observation_schema,
+            self._action_schema,
+            self._expected_action_width,
+            joint_count=joints,
         )
 
     def _resolve_config(self, model: Any) -> dict[str, Any]:
@@ -257,20 +285,16 @@ class RemoteEmbodimentPolicy:
                 )
             if not matched.servable:
                 raise PolicyFatal(f"checkpoint {self.cfg.checkpoint!r} is not servable")
+            self.model_record = matched
+            self._check_embodiment(matched)
             config = self._resolve_config(matched)
             spec = EmbodimentSpec.from_config(config)
             self.spec = spec
-            joint_count = int(self.ready.shape[0])
-            if spec.action_width != joint_count:
-                # Allow a wider action vector containing the joints when declared by legacy schema
-                if not (
-                    isinstance(self._action_schema, Mapping)
-                    and spec.action_width > joint_count
-                ):
-                    raise PolicyFatal(
-                        f"embodiment_config action width {spec.action_width} does not match "
-                        f"joint_count {joint_count}"
-                    )
+            if spec.action_width != self._expected_action_width:
+                raise PolicyFatal(
+                    f"embodiment_config action width {spec.action_width} does not match "
+                    f"actuator count {self._expected_action_width}"
+                )
             policy_config: dict[str, Any] = {
                 "checkpoint": self.cfg.checkpoint,
                 "embodiment": config,
@@ -291,6 +315,22 @@ class RemoteEmbodimentPolicy:
                 f"{type(exc).__name__}: {exc}"
             ) from exc
         return self
+
+    def _check_embodiment(self, model: Any) -> None:
+        expected = self.expected_embodiment
+        if not expected:
+            return
+        actual = getattr(model, "embodiment", None)
+        if not actual:
+            return
+        aliases = {"litearm": "litearm-pingpong", "litearm-pingpong": "litearm", "so101-sim": "so101"}
+        if str(actual) == expected:
+            return
+        if aliases.get(str(actual)) == expected or aliases.get(expected) == str(actual):
+            return
+        raise PolicyFatal(
+            f"model embodiment {actual!r} does not match device embodiment {expected!r}"
+        )
 
     def _drop_client(self) -> None:
         client = self._client
@@ -337,12 +377,40 @@ class RemoteEmbodimentPolicy:
             parts["prompt"] = self.prompt
         return parts
 
-    def _frames(self) -> dict[str, str]:
+    def _frames(self, now: float | None = None) -> dict[str, str]:
         spec = self.spec
+        placeholder = _PLACEHOLDER_FRAME_B64
         if spec is None or not spec.video_roles:
-            return {self.cfg.dummy_frame_key: self.cfg.dummy_frame_b64 or _PLACEHOLDER_FRAME_B64}
-        frame = self.cfg.dummy_frame_b64 or _PLACEHOLDER_FRAME_B64
-        return {f"video.{role}": frame for role in spec.video_roles}
+            self.video_missing_roles = []
+            return {self.cfg.dummy_frame_key: self.cfg.dummy_frame_b64 or placeholder}
+        frames: dict[str, str] = {}
+        missing: list[str] = []
+        if self.camera_manager is not None:
+            max_age = self.video_max_age_s
+            if max_age is None:
+                max_age = getattr(self.camera_manager, "video_max_age_s", None)
+            cam_now = (
+                self.camera_manager.clock()
+                if hasattr(self.camera_manager, "clock") and callable(self.camera_manager.clock)
+                else now
+            )
+            for role in spec.video_roles:
+                if max_age is not None and hasattr(self.camera_manager, "get_frame_b64"):
+                    b64, _reason = self.camera_manager.get_frame_b64(
+                        role, now=cam_now, max_age_s=max_age
+                    )
+                else:
+                    b64, _reason = self.camera_manager.get_frame_b64(role, now=cam_now)
+                if b64 is None:
+                    missing.append(role)
+                else:
+                    frames[f"video.{role}"] = b64
+        else:
+            missing = [str(role) for role in spec.video_roles]
+        for role in missing:
+            frames[f"video.{role}"] = placeholder
+        self.video_missing_roles = missing
+        return frames
 
     def _parse_action(self, reply: dict[str, Any]) -> np.ndarray:
         spec = self.spec
@@ -373,13 +441,11 @@ class RemoteEmbodimentPolicy:
                 )
             columns.append(arr)
         combined = np.concatenate(columns, axis=1)
-        joint_count = int(self.ready.shape[0])
-        if combined.shape[1] != joint_count:
-            if combined.shape[1] < joint_count:
-                raise PolicyFatal(
-                    f"action width {combined.shape[1]} is smaller than joint_count {joint_count}"
-                )
-            combined = combined[:, :joint_count]
+        if combined.shape[1] != self._expected_action_width:
+            raise PolicyFatal(
+                f"action width {combined.shape[1]} does not match expected "
+                f"{self._expected_action_width}; refusing to truncate or guess"
+            )
         return combined.astype(np.float32)
 
     def __call__(self, obs: np.ndarray) -> np.ndarray:
@@ -391,7 +457,7 @@ class RemoteEmbodimentPolicy:
             ts = self._frame_ts
         self._frame_ts = ts
         try:
-            self._client.set_observation(self._frames(), observation, timestamp=ts)
+            self._client.set_observation(self._frames(ts), observation, timestamp=ts)
         except self._dream.DreamError as exc:
             self.stats.failures += 1
             self.stats.last_error = f"{type(exc).__name__}: {exc}"
@@ -429,7 +495,11 @@ class RemoteEmbodimentPolicy:
         raise PolicyUnavailable(f"get_action failed after {attempts} attempts: {last_exc}") from last_exc
 
 
+# Backward-compatible name used by older callers/tests.
+RemoteEmbodimentPolicy = ContractSession
+
 __all__ = [
+    "ContractSession",
     "EmbodimentSpec",
     "PolicyError",
     "PolicyFatal",

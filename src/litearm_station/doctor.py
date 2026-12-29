@@ -10,6 +10,72 @@ from .discovery import discover_cameras, discover_serial_ports
 from .platform_client import PlatformApiError, PlatformClient, PlatformUnavailable
 
 
+def _check_model_contract(
+    cfg: StationConfig,
+    creds: Credentials,
+    model_id: str,
+    record: Callable[[str, bool, str], None],
+) -> None:
+    """Prints the ContractResolver preflight report for one model record."""
+    try:
+        from .actions import default_action_adapter_registry
+        from .cameras import CameraManager
+        from .contract import ContractResolver
+        from .drivers import create_driver
+        from .observations import build_observation_pipeline
+        from .settings import ensure_dream_importable
+
+        ensure_dream_importable()
+        import dream  # noqa: F401
+        from .config import build_policy_settings
+
+        settings = build_policy_settings(cfg, creds)
+        settings.apply_environment()
+        import dream as dream_mod
+
+        client = dream_mod.DreamClient(api_key=settings.api_key)
+        try:
+            models = client.get_models()
+            matched = next((m for m in models if getattr(m, "id", None) == model_id), None)
+            if matched is None:
+                record("model contract", False, f"checkpoint {model_id!r} not in /v1/models")
+                return
+            drv = create_driver(cfg, read_only=True)
+            drv.open()
+            try:
+                actuation = tuple(drv.actuation_spec())
+                manager = CameraManager(cfg, driver=drv, background=False)
+                pipeline = build_observation_pipeline(
+                    cfg, drv, manager, actuation=actuation, action_width=len(actuation)
+                )
+                resolver = ContractResolver(cfg, drv, pipeline, manager, actuation_spec=actuation)
+                contract = getattr(matched, "embodiment_config", None)
+                report = resolver.report(None, embodiment_config=contract)
+                if report["ok"]:
+                    record(
+                        "model contract",
+                        True,
+                        f"{model_id}: adapter={report['action_adapter']} "
+                        f"parts={list(report['observation_parts'])} roles={report['video_roles']}",
+                    )
+                else:
+                    record("model contract", False, "; ".join(report["errors"]))
+                for warning in report["warnings"]:
+                    stdout_detail = f"{model_id}: {warning}"
+                    record("model contract warning", True, stdout_detail, warn_only=True)
+                pipeline.close()
+                manager.close()
+            finally:
+                drv.close()
+        finally:
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception as exc:  # noqa: BLE001
+        record("model contract", False, f"{type(exc).__name__}: {exc}")
+
+
 def run_doctor(
     cfg: StationConfig,
     creds: Credentials,
@@ -17,6 +83,7 @@ def run_doctor(
     client: PlatformClient | None = None,
     stdout: Callable[[str], None] = print,
     skip_policy: bool = False,
+    model: str | None = None,
 ) -> int:
     results: list[tuple[str, str, str]] = []
 
@@ -96,6 +163,9 @@ def run_doctor(
                 )
             except Exception as exc:  # noqa: BLE001
                 record("policy endpoint", False, f"{type(exc).__name__}: {exc}")
+
+    if model:
+        _check_model_contract(cfg, creds, model, record)
 
     failed = any(level == "FAIL" for level, _, _ in results)
     stdout(f"[doctor] {'FAILED' if failed else 'OK'} ({len(results)} checks)")

@@ -212,15 +212,10 @@ class RunnerTest(unittest.TestCase):
         finally:
             lock.release()
 
-    def test_robot_run_closed_loop_with_fake_ball(self) -> None:
+    def test_robot_run_closed_loop(self) -> None:
         client = FakePlatformClient()
         ready = np.array(self.cfg.arms["follower_l"].home)
-        driver = FakeArmDriver(
-            max_joint_speed=0.5,
-            q0=ready,
-            ball_pos=np.array([0.44, 0.0, 0.36 + 0.2]),
-            ball_vel=np.array([0.0, 0.0, -0.1]),
-        )
+        driver = FakeArmDriver(max_joint_speed=0.5, q0=ready)
         calls = {"n": 0}
 
         def policy(obs):

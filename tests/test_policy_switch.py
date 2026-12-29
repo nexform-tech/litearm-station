@@ -83,14 +83,12 @@ class ControllerSwitchTest(unittest.TestCase):
         cfg = ControlConfig(
             control_hz=50.0,
             max_speed=0.75,
-            action_scale=0.85,
-            ema_alpha=0.3,
-            span=SPAN,
+            ema_alpha=1.0,
             watchdog_timeout_s=0.5,
             safe_stop=safe_stop,
         )
         clock = FakeClock()
-        ctrl = StationController(driver, READY, CENTER, cfg, policy=policy, clock=clock)
+        ctrl = StationController(driver, READY, cfg, policy=policy, clock=clock)
         return driver, ctrl, clock
 
     def test_switch_state_machine_stops_then_switches_then_runs(self) -> None:
@@ -98,7 +96,7 @@ class ControllerSwitchTest(unittest.TestCase):
         new = NamedPolicy("new")
         driver, ctrl, clock = self._make(policy=old)
         ctrl.start()
-        ctrl.tick(READY, np.zeros(7), ball_pos=CENTER, ball_vel=[0, 0, 0], now=0.0)
+        ctrl.tick(READY, np.zeros(7), now=0.0)
         self.assertEqual(old.calls, 1)
 
         ctrl.prepare_switch("new model")
@@ -109,14 +107,14 @@ class ControllerSwitchTest(unittest.TestCase):
 
         # Switching ticks never drive the arm.
         commands_before = len(driver.commands)
-        res = ctrl.tick(READY, np.zeros(7), ball_pos=CENTER, ball_vel=[0, 0, 0], now=0.02)
+        res = ctrl.tick(READY, np.zeros(7), now=0.02)
         self.assertFalse(res.active)
         self.assertEqual(len(driver.commands), commands_before)
 
         ctrl.complete_switch(new)
         self.assertEqual(ctrl.state, StationState.RUNNING)
         self.assertIs(ctrl.policy, new)
-        res = ctrl.tick(READY, np.zeros(7), ball_pos=CENTER, ball_vel=[0, 0, 0], now=0.04)
+        res = ctrl.tick(READY, np.zeros(7), now=0.04)
         self.assertTrue(res.active)
         self.assertEqual(new.calls, 1)
         self.assertEqual(old.calls, 1)
@@ -137,7 +135,7 @@ class ControllerSwitchTest(unittest.TestCase):
 
         commands_before = len(driver.commands)
         for i in range(5):
-            res = ctrl.tick(READY, np.zeros(7), ball_pos=CENTER, ball_vel=[0, 0, 0], now=i * 0.02)
+            res = ctrl.tick(READY, np.zeros(7), now=i * 0.02)
             self.assertFalse(res.active)
         self.assertEqual(len(driver.commands), commands_before)
 
@@ -172,7 +170,7 @@ class ControllerSwitchTest(unittest.TestCase):
         ctrl.complete_switch(unavailable)
         self.assertEqual(ctrl.state, StationState.RUNNING)
         for i in range(6):
-            res = ctrl.tick(READY, np.zeros(7), ball_pos=CENTER, ball_vel=[0, 0, 0], now=i * 0.02)
+            res = ctrl.tick(READY, np.zeros(7), now=i * 0.02)
         self.assertEqual(ctrl.state, StationState.SAFE_STOP)
         self.assertIn("starvation", res.reason)
         self.assertIn("timeout", res.policy_error)

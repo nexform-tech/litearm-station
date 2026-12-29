@@ -12,8 +12,10 @@ CLI 的命令与交互参照 DreamLabs CLI（<https://docs.dreamlabs.ai/>）。
 cd litearm-station
 python3 -m pip install -e .
 # 驱动插件按需安装（不在核心包里）：
-python3 -m pip install -e packages/litearm-driver-litearm   # LiteArm 真机/MuJoCo 驱动 + 观测来源
+python3 -m pip install -e packages/litearm-driver-litearm   # LiteArm 真机/MuJoCo 驱动（含可选夹爪执行器）
 python3 -m pip install -e packages/litearm-driver-so101     # SO-101 驱动
+python3 -m pip install -e packages/litearm-observer-ball    # 球观测提供者插件（仿真真值 / 真机 UDP+EKF）
+python3 -m pip install -e packages/litearm-adapter-pingpong # 颠球动作适配器插件
 ```
 
 核心依赖只有 `numpy`、`PyYAML`（平台 HTTP 客户端只用标准库）。Live View 另需 `av`（PyAV，自带
@@ -44,8 +46,9 @@ litearm setup --serial LA4-A-001 --name "LiteArm 工作台 A" \
 litearm devices
 litearm doctor
 
-# 4. 任务（dry-run 只读关节，不驱动电机）
+# 4. 任务（dry-run 真实调模型但只读执行，不写电机；模型不可达时退化为只读关节采样）
 litearm robot run --task "bounce" --dry-run --duration-s 2
+litearm doctor --model local/litearm-pingpong-v3-7750   # 输出契约匹配结果（part/视频角色/适配器/插件）
 litearm robot run --task "bounce" --max-s 10
 
 # 5. 在线待命（租约 + 心跳；stdin 可输入 start/stop/home/reset/quit）

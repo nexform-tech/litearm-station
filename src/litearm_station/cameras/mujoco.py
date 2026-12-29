@@ -36,7 +36,7 @@ class MuJoCoCamera(CameraSource):
     def open(self) -> None:
         if self._renderer is not None:
             return
-        snapshot = self.driver.mujoco_scene_snapshot()
+        snapshot = self._snapshot()
         if snapshot is None:
             raise CameraError(f"camera {self.name}: driver has no MuJoCo scene (driver.mode must be mujoco)")
         model = snapshot[0]
@@ -72,11 +72,22 @@ class MuJoCoCamera(CameraSource):
         self._camera = camera
         self._option = mujoco.MjvOption()
 
+    def _snapshot(self):
+        getter = getattr(self.driver, "scene_snapshot", None)
+        if callable(getter):
+            snapshot = getter()
+            if snapshot is not None:
+                return snapshot
+        legacy = getattr(self.driver, "mujoco_scene_snapshot", None)
+        if callable(legacy):
+            return legacy()
+        return None
+
     def read_rgb(self) -> np.ndarray | None:
         with self._lock:
             if self._renderer is None or self._data is None:
                 return None
-            snapshot = self.driver.mujoco_scene_snapshot()
+            snapshot = self._snapshot()
             if snapshot is None:
                 return None
             import mujoco

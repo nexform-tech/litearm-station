@@ -32,8 +32,9 @@ from .drivers import create_driver
 from .drivers.base import DriverError
 from .station.controller import ControlConfig, StationController, StationState
 from .station.link import LinkConfig, PlatformLink
+from .contract import ready_vector
 from .station.safety import SafetyError
-from .station.tasks import GenericTask
+from .station.tasks import EmbodimentTask
 
 READY = np.array([0.0, -0.5, 0.8, -0.3, 0.0, 0.2])
 CENTER = np.array([0.0, 0.0, 0.0])
@@ -83,53 +84,43 @@ class _UnstableClient:
 
 def _ready_of(cfg: StationConfig, driver: Any) -> np.ndarray:
     _, arm = cfg.primary_arm()
-    ready = np.asarray(arm.home, dtype=np.float64).reshape(-1)
-    if hasattr(driver, "describe"):
-        desc = driver.describe()
-        if desc.joint_count != ready.size:
-            ready = np.asarray(desc.home if desc.home is not None else READY[: desc.joint_count])
-    return ready
+    if hasattr(driver, "actuation_spec"):
+        return ready_vector(
+            driver,
+            driver.actuation_spec(),
+            arm.home,
+            gripper_home=getattr(arm, "gripper_home", None),
+        )
+    return np.asarray(arm.home, dtype=np.float64).reshape(-1)
 
 
 def _control_cfg(cfg: StationConfig, ready: np.ndarray) -> ControlConfig:
-    span = np.full(ready.size, 0.25, dtype=np.float64)
-    if cfg.station.bounce_span and len(cfg.station.bounce_span) == ready.size:
-        span = np.asarray(cfg.station.bounce_span, dtype=np.float64)
     return ControlConfig(
         control_hz=cfg.station.control_hz,
         max_speed=cfg.station.max_speed,
-        action_scale=cfg.station.action_scale,
-        ema_alpha=cfg.station.ema_alpha,
-        span=span,
+        ema_alpha=1.0,
         watchdog_timeout_s=cfg.station.watchdog_timeout_s,
         safe_stop="off" if cfg.station.safe_stop == "off" else "home",
-        home_speed=cfg.station.home_speed if hasattr(cfg.station, "home_speed") else 0.35,
+        home_speed=0.35,
     )
 
 
 def _controller(cfg: StationConfig, driver: Any, policy: Any, clock: FakeClock) -> StationController:
     ready = _ready_of(cfg, driver)
-    desc = driver.describe() if hasattr(driver, "describe") else None
-    if not hasattr(desc, "joint_count"):
-        desc = _generic(ready)
-    task = GenericTask(desc)
+    n = int(ready.size)
+    task = EmbodimentTask(
+        n,
+        [("arm_q", 0, n), ("arm_dq", n, 2 * n)],
+    )
     return StationController(
         driver,
         ready,
-        CENTER,
         _control_cfg(cfg, ready),
         policy=policy,
         clock=clock,
         task=task,
-    )
-
-
-def _generic(ready: np.ndarray):
-    from .embodiment import EmbodimentDescription, JointSpec
-
-    return EmbodimentDescription(
-        id="certification",
-        joints=tuple(JointSpec(f"j{i}", -np.pi, np.pi) for i in range(ready.size)),
+        actuation_spec=driver.actuation_spec() if hasattr(driver, "actuation_spec") else None,
+        action_dim=n,
     )
 
 
@@ -156,7 +147,10 @@ def certify_driver(
         drv = create_driver(cfg, read_only=True, plugin=plugin)
         drv.open()
         try:
-            _, q, dq = drv.state()
+            if hasattr(drv, "read_actuation"):
+                _, q, dq = drv.read_actuation()
+            else:
+                _, q, dq = drv.state()
             arr = np.asarray(q, dtype=float).reshape(-1)
             assert arr.size >= 1 and np.isfinite(arr).all() and np.isfinite(dq).all()
             try:
@@ -176,7 +170,7 @@ def certify_driver(
             desc = drv.describe()
             upper = np.asarray(desc.joint_upper, dtype=float)
             lower = np.asarray(desc.joint_lower, dtype=float)
-            outside = upper + 1.0
+            outside = np.concatenate((upper[: lower.size] + 1.0,))[: desc.joint_count]
             rejected = False
             try:
                 drv.command(outside)
@@ -191,10 +185,12 @@ def certify_driver(
             for i in range(20):
                 clk.t += 0.02
                 ctrl.tick(ready, np.zeros(ready.size), now=clk.t)
-                assert np.all(ctrl.target >= lower - 1e-9) and np.all(ctrl.target <= upper + 1e-9)
-                assert np.all(np.abs(ctrl.target - ready) <= 0.25 + 1e-6)
+                assert np.all(ctrl.target >= ctrl.limits[:, 0] - 1e-9)
+                assert np.all(ctrl.target <= ctrl.limits[:, 1] + 1e-9)
+                max_step = 0.02 * cfg.station.max_speed * (i + 1)
+                assert np.all(np.abs(ctrl.target - ready) <= max_step + 1e-6)
             ctrl.stop()
-            return "out-of-limit command rejected; controller targets clamped to safe window"
+            return "out-of-limit command rejected; controller targets clamped to actuator limits"
         finally:
             drv.close()
 
@@ -282,14 +278,16 @@ def certify_driver(
             ready = _ready_of(cfg, drv)
             policy = ZeroChunkPolicy(joint_count=ready.size, horizon=4)
             ctrl = _controller(cfg, drv, policy, clock_)
-            desc = drv.describe()
-            lower = np.asarray(desc.joint_lower, dtype=float)
-            upper = np.asarray(desc.joint_upper, dtype=float)
+            lower = ctrl.limits[:, 0]
+            upper = ctrl.limits[:, 1]
             ctrl.start()
             active = 0
             for i in range(int(long_run_steps)):
                 clock_.t += 0.02
-                _, q, dq = drv.state()
+                if hasattr(drv, "read_actuation"):
+                    _, q, dq = drv.read_actuation()
+                else:
+                    _, q, dq = drv.state()
                 res = ctrl.tick(np.asarray(q), np.asarray(dq), now=clock_.t)
                 drv.tick()
                 if res.active:

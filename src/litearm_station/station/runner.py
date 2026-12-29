@@ -22,6 +22,7 @@ from typing import Any, Callable
 
 import numpy as np
 
+from ..cameras import CameraManager
 from ..config import (
     Credentials,
     StationConfig,
@@ -29,15 +30,14 @@ from ..config import (
     capabilities,
     run_dir,
 )
+from ..contract import ContractResolver, ready_vector
 from ..drivers import create_driver
 from ..gui.service import (
     CONTROL_ACTIONS,
     StationService,
     close_policy as _close_policy,
-    collect_observations as _collect_observations,
     control_config as _control_config,
     create_policy,
-    ensure_observation_support as _ensure_observation_support,
     make_client as _make_client,
     policy_settings as _policy_settings,
     policy_summary as _policy_summary,
@@ -45,9 +45,12 @@ from ..gui.service import (
     resolve_ready_center as _resolve_ready_center,
     resolve_span as _resolve_span,
 )
+from ..observations import build_observation_pipeline
 from ..platform_client import PlatformApiError, PlatformClient, PlatformUnavailable
+from ..policy_client import PolicyFatal
+from ..station.policy import PolicyCompatibilityError
 from .controller import StationController, StationState
-from .tasks import make_task
+from .tasks import legacy_embodiment_config, make_task
 from .errors import RunnerError
 from .link import LinkConfig, PlatformLink
 
@@ -157,7 +160,10 @@ def run_dry_run(
         deadline = time.monotonic() + max(0.0, duration_s)
         next_t = time.monotonic()
         while time.monotonic() < deadline:
-            _, q, dq = drv.state()
+            if hasattr(drv, "read_actuation"):
+                _, q, dq = drv.read_actuation()
+            else:
+                _, q, dq = drv.state()
             samples.append(np.asarray(q, dtype=float))
             dq_samples.append(np.asarray(dq, dtype=float))
             next_t += period
@@ -314,6 +320,202 @@ def run_robot_up(
 # -- robot run ---------------------------------------------------------------------
 
 
+class _ReadOnlyActuationProxy:
+    """Delegates reads/ticks to a driver but swallows every motion command."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.blocked_writes = 0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def write_actuation(self, target, *, now=None) -> None:
+        self.blocked_writes += 1
+
+    def command(self, q_target) -> None:
+        self.blocked_writes += 1
+
+    def ramp_to(self, q_goal, max_vel: float = 0.35, settle_s: float = 0.3) -> None:
+        self.blocked_writes += 1
+
+    def ramp_to_actuation(self, target, max_vel: float = 0.35, settle_s: float = 0.3) -> None:
+        self.blocked_writes += 1
+
+    def torque_off(self) -> None:
+        return None
+
+    def estop(self) -> None:
+        return None
+
+
+def _run_robot_run_dry(
+    cfg: StationConfig,
+    creds: Credentials,
+    task: str,
+    *,
+    duration_s: float,
+    driver: Any,
+    policy: Any,
+    policy_factory: Callable[[], Any] | None,
+    stdout: Callable[[str], None],
+) -> dict[str, Any]:
+    """``robot run --dry-run``: call the real model, never write motors.
+
+    Falls back to joint-only read-only sampling when the policy endpoint is not
+    reachable (offline CLI use).
+    """
+    try:
+        drv = driver or create_driver(cfg, read_only=True)
+        proxy = _ReadOnlyActuationProxy(drv)
+        pipeline = None
+        camera_manager = None
+        pol = None
+        drv.open()
+        try:
+            arm_cfg = getattr(drv, "_arm_cfg", None)
+            _, arm = cfg.primary_arm()
+            actuation = tuple(drv.actuation_spec())
+            ready_actuation = ready_vector(
+                drv, actuation, arm.home, gripper_home=getattr(arm, "gripper_home", None)
+            )
+            joint_count = sum(1 for a in actuation if getattr(a, "kind", "joint") == "joint")
+            ready_center = _resolve_ready_center(cfg, arm_cfg)
+            ctrl_cfg = _control_config(cfg, arm_cfg, joint_count)
+            camera_manager = CameraManager(cfg, driver=drv, background=True)
+            pipeline = build_observation_pipeline(
+                cfg, drv, camera_manager, actuation=actuation, action_width=len(actuation)
+            )
+            pol = policy or (policy_factory() if policy_factory else create_policy(
+                cfg,
+                creds,
+                ready_actuation,
+                ready_center,
+                actuation_spec=actuation,
+                action_width=len(actuation),
+                camera_manager=camera_manager,
+            ))
+            task_obj = make_task(
+                (cfg.robot.embodiment or "").strip(),
+                joint_count=joint_count,
+                ready=ready_actuation,
+                ready_center=ready_center,
+                observation_schema=cfg.policy.observation_schema,
+                action_schema=cfg.policy.action_schema,
+                embodiment_config=cfg.policy.embodiment_config,
+                action_width=len(actuation),
+            )
+            controller = StationController(
+                proxy,
+                ready_actuation,
+                ctrl_cfg,
+                policy=pol,
+                dry_run=False,
+                task=task_obj,
+                observation_pipeline=pipeline,
+                actuation_spec=actuation,
+                action_schema=cfg.policy.action_schema,
+                action_dim=len(actuation),
+            )
+            resolver = ContractResolver(
+                cfg, proxy, pipeline, camera_manager, actuation_spec=actuation, ready=ready_actuation
+            )
+            contract = getattr(pol, "embodiment_config", None)
+            if not isinstance(contract, dict):
+                contract = cfg.policy.embodiment_config if isinstance(cfg.policy.embodiment_config, dict) else None
+            if not isinstance(contract, dict):
+                contract = legacy_embodiment_config(
+                    cfg.policy.observation_schema,
+                    cfg.policy.action_schema,
+                    len(actuation),
+                    joint_count=joint_count,
+                )
+            result = resolver.preflight(
+                pol,
+                embodiment_config=contract,
+                action_space=getattr(pol, "action_space", "joint") or "joint",
+                action_hz=getattr(pol, "action_hz", None) or cfg.policy.action_hz,
+            )
+            extra_required = getattr(pol, "required_state_parts", None)
+            if callable(extra_required):
+                extra_required = extra_required()
+            if extra_required:
+                missing = pipeline.missing_parts(list(extra_required))
+                if missing:
+                    result.errors.append(f"missing state part(s) {missing}")
+                    result.ok = False
+            for warning in result.warnings:
+                _log_line("dry-run", f"contract: {warning}", stdout)
+            if not result.ok:
+                raise PolicyCompatibilityError("; ".join(result.errors))
+            if result.adapter is not None:
+                controller.set_action_adapter(result.adapter)
+            controller.set_policy(pol)
+            try:
+                pipeline.reset_episode()
+            except Exception:  # noqa: BLE001
+                pass
+            controller.start()
+            period = 1.0 / cfg.station.control_hz
+            started = time.monotonic()
+            next_t = started
+            ticks = 0
+            while time.monotonic() - started < max(0.0, duration_s):
+                now = time.monotonic()
+                _, pos, vel = drv.read_actuation() if hasattr(drv, "read_actuation") else drv.state()
+                res = controller.tick(pos, vel, now=now)
+                drv.tick()
+                ticks += 1
+                next_t += period
+                delay = next_t - time.monotonic()
+                if delay > 0:
+                    time.sleep(min(delay, 0.05))
+            try:
+                controller.stop("dry-run complete")
+            except Exception:  # noqa: BLE001
+                pass
+            calls = int(getattr(getattr(pol, "stats", None), "requests", 0) or 0)
+            _log_line(
+                "dry-run",
+                f"ticks={ticks} policy_calls={calls} writes_blocked={proxy.blocked_writes} "
+                "read-only: no motor commands sent",
+                stdout,
+            )
+            return {
+                "exit_code": 0,
+                "mode": "model",
+                "ticks": ticks,
+                "samples": ticks,
+                "policy_calls": calls,
+                "writes_blocked": proxy.blocked_writes,
+                "controller": controller.summary(),
+                "policy": _policy_summary(pol),
+            }
+        finally:
+            if pipeline is not None:
+                try:
+                    pipeline.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            if camera_manager is not None:
+                try:
+                    camera_manager.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            try:
+                drv.close()
+            except Exception:  # noqa: BLE001
+                pass
+            _close_policy(pol)
+    except Exception as exc:  # noqa: BLE001 - offline dry-run falls back to joint sampling
+        _log_line(
+            "dry-run",
+            f"model dry-run unavailable ({type(exc).__name__}: {exc}); joint-only read-only dry-run",
+            stdout,
+        )
+        return run_dry_run(cfg, duration_s=duration_s, driver=driver, stdout=stdout)
+
+
 def run_robot_run(
     cfg: StationConfig,
     creds: Credentials,
@@ -333,7 +535,16 @@ def run_robot_run(
 ) -> dict[str, Any]:
     """Run one task closed-loop with the configured driver and policy."""
     if dry_run:
-        return run_dry_run(cfg, duration_s=duration_s, driver=driver, stdout=stdout)
+        return _run_robot_run_dry(
+            cfg,
+            creds,
+            task,
+            duration_s=duration_s,
+            driver=driver,
+            policy=policy,
+            policy_factory=policy_factory,
+            stdout=stdout,
+        )
 
     apply_credentials_to_env(creds, cfg)
     device_id = _require_device_id(cfg)
@@ -351,37 +562,104 @@ def run_robot_run(
     pol = policy
     link = None
     controller = None
+    pipeline = None
+    camera_manager = None
     exit_code = 0
     open_driver = False
     try:
         drv.open()
         open_driver = True
         arm_cfg = getattr(drv, "_arm_cfg", None)
+        actuation = tuple(drv.actuation_spec())
+        ready_actuation = ready_vector(
+            drv, actuation, arm.home, gripper_home=getattr(arm, "gripper_home", None)
+        )
+        joint_count = sum(1 for a in actuation if getattr(a, "kind", "joint") == "joint")
         ready_center = _resolve_ready_center(cfg, arm_cfg)
-        ctrl_cfg = _control_config(cfg, arm_cfg, int(ready.size))
+        ctrl_cfg = _control_config(cfg, arm_cfg, joint_count)
+        camera_manager = CameraManager(cfg, driver=drv, background=True)
+        pipeline = build_observation_pipeline(
+            cfg,
+            drv,
+            camera_manager,
+            actuation=actuation,
+            action_width=len(actuation),
+        )
         if pol is None:
-            pol = policy_factory() if policy_factory else create_policy(cfg, creds, ready, ready_center)
-        if pol is not None:
-            _ensure_observation_support(drv, pol)
+            pol = policy_factory() if policy_factory else create_policy(
+                cfg,
+                creds,
+                ready_actuation,
+                ready_center,
+                actuation_spec=actuation,
+                action_width=len(actuation),
+                camera_manager=camera_manager,
+            )
         task = make_task(
             (cfg.robot.embodiment or "").strip(),
-            joint_count=int(ready.size),
-            ready=ready,
+            joint_count=joint_count,
+            ready=ready_actuation,
             ready_center=ready_center,
             observation_schema=cfg.policy.observation_schema,
             action_schema=cfg.policy.action_schema,
             embodiment_config=cfg.policy.embodiment_config,
+            action_width=len(actuation),
         )
         controller = StationController(
             drv,
-            ready,
-            ready_center,
+            ready_actuation,
             ctrl_cfg,
             policy=pol,
             dry_run=False,
             task=task,
+            observation_pipeline=pipeline,
+            actuation_spec=actuation,
             action_schema=cfg.policy.action_schema,
+            action_dim=len(actuation),
         )
+        if pol is not None:
+            resolver = ContractResolver(
+                cfg,
+                drv,
+                pipeline,
+                camera_manager,
+                actuation_spec=actuation,
+                ready=ready_actuation,
+            )
+            contract = getattr(pol, "embodiment_config", None)
+            if not isinstance(contract, dict):
+                contract = cfg.policy.embodiment_config if isinstance(cfg.policy.embodiment_config, dict) else None
+            if not isinstance(contract, dict):
+                contract = legacy_embodiment_config(
+                    cfg.policy.observation_schema,
+                    cfg.policy.action_schema,
+                    len(actuation),
+                    joint_count=joint_count,
+                )
+            result = resolver.preflight(
+                pol,
+                embodiment_config=contract,
+                action_space=getattr(pol, "action_space", "joint") or "joint",
+                action_hz=getattr(pol, "action_hz", None) or cfg.policy.action_hz,
+            )
+            extra_required = getattr(pol, "required_state_parts", None)
+            if callable(extra_required):
+                extra_required = extra_required()
+            if extra_required:
+                missing = pipeline.missing_parts(list(extra_required))
+                if missing:
+                    result.errors.append(
+                        f"observation pipeline cannot provide state part(s) {missing}; "
+                        f"installed providers: {', '.join(pipeline.provider_names) or 'none'}"
+                    )
+                    result.ok = False
+            for warning in result.warnings:
+                _log_line("robot run", f"contract: {warning}", stdout)
+            if not result.ok:
+                raise PolicyCompatibilityError("; ".join(result.errors))
+            if result.adapter is not None:
+                controller.set_action_adapter(result.adapter)
+            controller.set_policy(pol)
         link = PlatformLink(
             api,
             device_id,
@@ -398,12 +676,27 @@ def run_robot_run(
             on_disconnect=lambda reason: controller.emergency_stop(f"platform disconnect: {reason}"),
         )
         try:
+            caps = capabilities(cfg)
+            caps["actuators"] = [a.to_dict() for a in actuation]
+            caps["observation_parts"] = pipeline.observation_parts()
+            caps["observation_plugins"] = pipeline.provider_names
+            caps["video_roles"] = camera_manager.video_roles
+            caps["camera_sources"] = camera_manager.camera_sources()
+            link.capabilities = caps
+        except Exception:  # noqa: BLE001
+            pass
+        try:
             link.acquire()
         except PlatformApiError as exc:
             raise RunnerError(
                 f"cannot control device {device_id}: {exc.status_code} {exc.code}: {exc.message}"
             ) from exc
 
+        if dry_run is False:
+            try:
+                pipeline.reset_episode()
+            except Exception:  # noqa: BLE001
+                pass
         controller.start()
         _log_line("robot run", f"task={task!r} device={device_id} state=running", stdout)
 
@@ -417,14 +710,13 @@ def run_robot_run(
             if max_s > 0 and now - started_at >= max_s:
                 _log_line("robot run", "max duration reached", stdout)
                 break
-            _, q, dq = drv.state()
+            _, q, dq = drv.read_actuation()
             if drv.fault_reason:
                 controller.emergency_stop(f"driver fault: {drv.fault_reason}")
                 _log_line("robot run", f"fault: {drv.fault_reason}", stdout)
                 break
 
-            observations = _collect_observations(drv, controller.task)
-            res = controller.tick(q, dq, observations=observations, now=now)
+            res = controller.tick(q, dq, now=now)
             drv.tick()
 
             link.set_status("BUSY")
@@ -474,6 +766,16 @@ def run_robot_run(
                 print(f"[robot run] home warning: {exc}", file=sys.stderr)
         if link is not None:
             link.close("OFFLINE")
+        if pipeline is not None:
+            try:
+                pipeline.close()
+            except Exception as exc:  # noqa: BLE001
+                print(f"[robot run] pipeline close warning: {exc}", file=sys.stderr)
+        if camera_manager is not None:
+            try:
+                camera_manager.close()
+            except Exception as exc:  # noqa: BLE001
+                print(f"[robot run] camera close warning: {exc}", file=sys.stderr)
         if open_driver:
             try:
                 drv.close()

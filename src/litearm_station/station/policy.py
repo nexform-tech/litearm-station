@@ -207,8 +207,8 @@ class PolicyRegistry:
 
 
 
-class GenericJointPolicyAdapter:
-    """Joint-space DreamLabs adapter driven by the model's ``embodiment_config``."""
+class ContractPolicyAdapter:
+    """Joint-space DreamLabs adapter opening a :class:`ContractSession`."""
 
     name = "generic-joint"
     action_spaces = ("joint",)
@@ -226,9 +226,13 @@ class GenericJointPolicyAdapter:
         cfg: Any,
         creds: Any,
         ready: np.ndarray,
-        ready_center: np.ndarray,
+        ready_center: np.ndarray | None = None,
         settings: Any = None,
         eef_mapper: EefToJointMapper | None = None,
+        actuation_spec: Any = None,
+        action_width: int | None = None,
+        camera_manager: Any = None,
+        video_max_age_s: float | None = None,
     ) -> Any:
         if eef_mapper is not None:
             raise PolicyCompatibilityError("generic joint policy is joint-space; eef mapping does not apply")
@@ -239,11 +243,11 @@ class GenericJointPolicyAdapter:
             from ..config import build_policy_settings
 
             settings = build_policy_settings(cfg, creds)
-        from ..policy_client import RemoteEmbodimentPolicy
+        from ..policy_client import ContractSession
 
         settings_for_model = dataclasses.replace(settings, checkpoint=checkpoint)
         prompt = str(getattr(cfg.live, "prompt", "") or "")
-        return RemoteEmbodimentPolicy(
+        return ContractSession(
             settings_for_model,
             ready,
             ready_center,
@@ -252,11 +256,20 @@ class GenericJointPolicyAdapter:
             action_schema=getattr(cfg.policy, "action_schema", None),
             action_hz=cfg.policy.action_hz,
             prompt=prompt,
+            actuation_spec=actuation_spec,
+            action_width=action_width,
+            expected_embodiment=getattr(cfg.robot, "embodiment", None),
+            camera_manager=camera_manager,
+            video_max_age_s=video_max_age_s,
         ).open()
 
 
+# Backward-compatible alias.
+GenericJointPolicyAdapter = ContractPolicyAdapter
+
+
 def default_policy_registry() -> PolicyRegistry:
-    return PolicyRegistry([GenericJointPolicyAdapter()])
+    return PolicyRegistry([ContractPolicyAdapter()])
 
 
 def open_policy_from_registry(
@@ -266,12 +279,35 @@ def open_policy_from_registry(
     cfg: Any,
     creds: Any,
     ready: np.ndarray,
-    ready_center: np.ndarray,
+    ready_center: np.ndarray | None = None,
     settings: Any = None,
+    actuation_spec: Any = None,
+    action_width: int | None = None,
+    camera_manager: Any = None,
+    video_max_age_s: float | None = None,
 ) -> Any:
     """Resolves the selection (schema check) and opens the matching policy."""
     resolved = registry.resolve(selection, cfg.robot.embodiment)
-    policy = resolved.adapter.open(
+    kwargs: dict[str, Any] = {}
+    if actuation_spec is not None:
+        kwargs["actuation_spec"] = actuation_spec
+    if action_width is not None:
+        kwargs["action_width"] = action_width
+    if camera_manager is not None:
+        kwargs["camera_manager"] = camera_manager
+    if video_max_age_s is not None:
+        kwargs["video_max_age_s"] = video_max_age_s
+    op = resolved.adapter.open
+    try:
+        import inspect
+
+        params = inspect.signature(op).parameters
+        accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if not accepts_kwargs:
+            kwargs = {k: v for k, v in kwargs.items() if k in params}
+    except (TypeError, ValueError):
+        pass
+    policy = op(
         resolved.selection,
         cfg=cfg,
         creds=creds,
@@ -279,6 +315,7 @@ def open_policy_from_registry(
         ready_center=ready_center,
         settings=settings,
         eef_mapper=resolved.eef_mapper,
+        **kwargs,
     )
     if resolved.eef_mapper is not None:
         return MappedActionPolicy(policy, resolved.eef_mapper)
@@ -288,6 +325,7 @@ def open_policy_from_registry(
 __all__ = [
     "ACTION_SPACES",
     "EefToJointMapper",
+    "ContractPolicyAdapter",
     "GenericJointPolicyAdapter",
     "JOINT_ACTION_DIM",
     "MappedActionPolicy",

@@ -1,6 +1,9 @@
 # MuJoCo 仿真 + Live View 示例配置（复制到 ~/.litearm/station.yaml 后按需修改；
 # 不要提交含真实 API Key 的文件，API Key 只放 ~/.litearm/credentials）。
-# 需要先安装驱动插件：pip install -e packages/litearm-driver-litearm
+# 需要先安装驱动与插件：
+#   pip install -e packages/litearm-driver-litearm
+#   pip install -e packages/litearm-observer-ball
+#   pip install -e packages/litearm-adapter-pingpong
 version: 1
 platform:
   api_url: http://localhost:3000
@@ -17,17 +20,13 @@ robot:
 station:
   control_hz: 50.0
   max_speed: 1.0
-  action_scale: 0.85
-  ema_alpha: 0.3
-  bounce_span: null          # null -> 模型默认 BOUNCE_SPAN
   heartbeat_interval_s: 2.0
   lease_ttl_s: 15.0
   heartbeat_timeout_s: 10.0
   watchdog_timeout_s: 0.5
   safe_stop: home
-  ready_center: [0.44, 0.0, 0.36]
-  ball_drop_height_m: 0.25
-  ball_drop_velocity: [0.0, 0.0, -0.3]
+  # 通用可选低通平滑（1.0 = 不平滑）；颠球专用 EMA/窗口在 actions.pingpong.config
+  control_ema_alpha: 1.0
 arms:
   follower_l:
     port: ''
@@ -51,6 +50,25 @@ cameras:
     distance: 1.0
     azimuth: 180.0
     elevation: -30.0
+# 观测提供者插件（state part 由核心按 part 名合并；重名冲突会在启动预检报错）
+observations:
+  ball:
+    plugin: litearm-ball-tracker
+    config:
+      mode: mujoco
+      ready_center: [0.44, 0.0, 0.36]
+      drop_height_m: 0.25
+      drop_velocity: [0.0, 0.0, -0.3]
+# 动作适配器插件（归一化窗口 / EMA / 调平偏移都在插件 config）
+actions:
+  pingpong:
+    config:
+      span: [0.10, 0.20, 0.16, 0.15, 0.10, 0.10, 0.16]
+      action_scale: 0.85
+      ema_alpha: 0.3
+      max_speed: 1.0
+      control_hz: 50.0
+      level_offset: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 policy:
   checkpoint: local/litearm-pingpong-v3-7750
   backend: platform
@@ -60,6 +78,11 @@ policy:
   deadline_ms: 20.0
   retries: 2
   npz_path: ''
+  action_adapter: pingpong
+  camera_hz: 10.0
+  video_max_age_s: 0.3
+  # video_roles: {top: top}         # 可选：显式把 video.<role> 映射到相机名
+  # require_video_roles: [wrist]    # VLA 等必需视频模型：缺相机时拒绝 Start
 live:
   enabled: true
   robot_id: ''
@@ -76,3 +99,6 @@ driver:
   mode: mujoco
   project_dir: ''            # 空 -> 自动查找 litearm-pingpong-sim2real
   realtime: true
+  # 夹取 VLA 场景开启夹爪执行器（7 关节 + 1 夹爪 = 8 维动作）：
+  # config:
+  #   gripper: {enabled: true, name: right_grip, lower: 0.0, upper: 1.1, unit: rad}

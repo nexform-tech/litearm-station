@@ -17,6 +17,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Mapping, Sequence
 
 __all__ = [
+    "ActuatorSpec",
     "EmbodimentDescription",
     "GripperSpec",
     "JointSpec",
@@ -31,6 +32,42 @@ __all__ = [
     "resolve_embodiment",
     "unregister_embodiment",
 ]
+
+
+@dataclass(frozen=True)
+class ActuatorSpec:
+    """One commandable actuator: a joint (rad) or a gripper (model unit)."""
+
+    name: str
+    kind: str  # "joint" | "gripper"
+    lower: float
+    upper: float
+    max_velocity: float
+    unit: str = "rad"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name:
+            raise ValueError("actuator name must not be empty")
+        if self.kind not in ("joint", "gripper"):
+            raise ValueError(f"actuator kind must be 'joint' or 'gripper', got {self.kind!r}")
+        if not math.isfinite(self.lower) or not math.isfinite(self.upper):
+            raise ValueError(f"actuator {self.name!r} limits must be finite")
+        if self.lower >= self.upper:
+            raise ValueError(
+                f"actuator {self.name!r} lower limit {self.lower} must be < upper {self.upper}"
+            )
+        if not math.isfinite(self.max_velocity) or self.max_velocity <= 0:
+            raise ValueError(f"actuator {self.name!r} max_velocity must be > 0")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "kind": self.kind,
+            "lower": self.lower,
+            "upper": self.upper,
+            "max_velocity": self.max_velocity,
+            "unit": self.unit,
+        }
 
 
 @dataclass(frozen=True)
@@ -143,6 +180,40 @@ class EmbodimentDescription:
     @property
     def dual_arm(self) -> bool:
         return self.arm_count > 1
+
+    @property
+    def actuators(self) -> tuple[ActuatorSpec, ...]:
+        """Actuator layout view: joints followed by gripper DOFs."""
+        specs: list[ActuatorSpec] = []
+        for joint in self.joints:
+            velocity = joint.velocity if joint.velocity is not None else 1.0
+            specs.append(
+                ActuatorSpec(
+                    name=joint.name,
+                    kind="joint",
+                    lower=float(joint.lower),
+                    upper=float(joint.upper),
+                    max_velocity=float(velocity),
+                    unit="rad",
+                )
+            )
+        for gripper in self.grippers:
+            if gripper.dof == 1:
+                names = [gripper.name]
+            else:
+                names = [f"{gripper.name}_{i + 1}" for i in range(gripper.dof)]
+            for name in names:
+                specs.append(
+                    ActuatorSpec(
+                        name=name,
+                        kind="gripper",
+                        lower=float(gripper.lower),
+                        upper=float(gripper.upper),
+                        max_velocity=1.0,
+                        unit=gripper.unit,
+                    )
+                )
+        return tuple(specs)
 
     @property
     def joint_lower(self) -> tuple[float, ...]:

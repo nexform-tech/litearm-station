@@ -1,16 +1,21 @@
-"""Generic robot driver interface (B13).
+"""Generic robot driver interface (actuator based).
 
-``RobotDriver`` generalizes the legacy 7-DOF ``ArmDriver`` contract:
+``RobotDriver`` is the hardware contract used by the station control loop:
 
-* capability description via ``describe()`` (an
-  :class:`litearm_station.embodiment.EmbodimentDescription`) and ``capabilities()``;
-* optional ``estop()`` (defaults to ``torque_off()``) in addition to the existing
-  ``open``/``close``/``state``/``command``/``tick``/``ramp_to``/``torque_off``
-  methods so the current control loop keeps working unchanged;
-* optional observation providers: ``observation_parts()`` lists extra state parts the
-  driver can measure (e.g. an externally tracked object) and ``observe_parts(names)``
-  returns them; ``reset_episode()`` is a generic per-episode hook.  These keep
-  task-specific logic out of the core client.
+* ``actuation_spec()`` lists the actuators the driver can read and command
+  (joints and grippers) with their limits, units and velocity ratings;
+* ``read_actuation()`` returns ``(t, pos[N], vel[N])`` in actuator-spec order;
+* ``write_actuation(target, now=...)`` commands a float ``target[N]`` vector.
+
+Legacy drivers that only implement the 7-DOF ``state()``/``command()``/
+``ramp_to()`` methods keep working: the default ``actuation_spec()`` is derived
+from ``describe().joints`` and the default ``read_actuation()``/``write_actuation()``
+adapt the legacy joint methods.  A driver that advertises grippers in
+``actuation_spec()`` must override the actuation methods (the legacy adapter
+refuses to silently drop gripper commands).
+
+Observation parts, scene reset side effects and task semantics live outside the
+driver (observation-provider plugins and action-adapter plugins).
 
 External drivers are created through :func:`litearm_station.drivers.create_driver`.
 """
@@ -20,11 +25,11 @@ from __future__ import annotations
 import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any, Literal, Mapping
 
 import numpy as np
 
-from ..embodiment import EmbodimentDescription, generic_embodiment
+from ..embodiment import ActuatorSpec, EmbodimentDescription, generic_embodiment
 
 
 class DriverError(Exception):
@@ -76,7 +81,7 @@ class RobotDriver(ABC):
 
     @abstractmethod
     def state(self) -> tuple[float, np.ndarray, np.ndarray]:
-        """Return ``(t, q, dq)`` with joint positions and velocities."""
+        """Return ``(t, q, dq)`` with joint positions and velocities (legacy)."""
 
     @abstractmethod
     def command(self, q_target: np.ndarray) -> None: ...
@@ -131,28 +136,119 @@ class RobotDriver(ABC):
             max_velocity=max_speed,
         )
 
+    # -- actuator interface --------------------------------------------------------
+
+    def actuation_spec(self) -> tuple[ActuatorSpec, ...]:
+        """Actuators this driver commands, in read/write vector order.
+
+        The default derives joint actuators from ``describe()`` so legacy
+        joint-only drivers work unchanged.  Drivers with grippers override this.
+        """
+        desc = self.describe()
+        joint_speeds = [j.velocity for j in desc.joints if j.velocity is not None]
+        default_speed = min(joint_speeds) if joint_speeds else 1.0
+        return tuple(
+            ActuatorSpec(
+                name=joint.name,
+                kind="joint",
+                lower=float(joint.lower),
+                upper=float(joint.upper),
+                max_velocity=float(joint.velocity if joint.velocity is not None else default_speed),
+                unit="rad",
+            )
+            for joint in desc.joints
+        )
+
+    def _legacy_joint_shapes(self) -> tuple[int, int]:
+        spec = self.actuation_spec()
+        joint_total = sum(1 for a in spec if a.kind == "joint")
+        return len(spec), joint_total
+
+    def read_actuation(self) -> tuple[float, np.ndarray, np.ndarray]:
+        """Return ``(t, pos[N], vel[N])`` in ``actuation_spec()`` order.
+
+        Default adapts the legacy ``state()`` joint tuple; it refuses vectors
+        whose width does not match the actuation spec (e.g. an advertised
+        gripper without a reader).
+        """
+        spec = self.actuation_spec()
+        t, q, dq = self.state()
+        pos = np.asarray(q, dtype=np.float64).reshape(-1)
+        vel = np.asarray(dq, dtype=np.float64).reshape(-1)
+        if pos.shape != (len(spec),) or vel.shape != (len(spec),):
+            raise DriverError(
+                f"driver {self.name!r} returned state width {pos.size}/{vel.size}, "
+                f"actuation_spec() expects {len(spec)} (override read_actuation for grippers)"
+            )
+        return float(t), pos.copy(), vel.copy()
+
+    def write_actuation(self, target: np.ndarray, *, now: float | None = None) -> None:
+        """Command actuator targets ``target[N]`` in ``actuation_spec()`` order.
+
+        Default adapts to legacy ``command(q_target)`` for joint-only specs and
+        refuses to silently ignore gripper actuators.
+        """
+        arr = np.asarray(target, dtype=np.float64).reshape(-1)
+        spec = self.actuation_spec()
+        if arr.shape != (len(spec),):
+            raise DriverError(
+                f"driver {self.name!r} target has {arr.size} values, expected {len(spec)}"
+            )
+        if not np.isfinite(arr).all():
+            raise DriverError(f"driver {self.name!r} target contains non-finite values")
+        grippers = [a.name for a in spec if a.kind == "gripper"]
+        if grippers:
+            raise DriverError(
+                f"driver {self.name!r} advertises gripper actuator(s) {grippers} but does not "
+                "implement write_actuation()"
+            )
+        self.command(arr)
+
+    def ramp_to_actuation(
+        self, target: np.ndarray, max_vel: float = 0.35, settle_s: float = 0.3
+    ) -> None:
+        """Smoothly move to an actuator target vector (safe-stop ``home``)."""
+        arr = np.asarray(target, dtype=np.float64).reshape(-1)
+        spec = self.actuation_spec()
+        if arr.shape != (len(spec),):
+            raise DriverError(
+                f"driver {self.name!r} target has {arr.size} values, expected {len(spec)}"
+            )
+        if any(a.kind == "gripper" for a in spec):
+            raise DriverError(
+                f"driver {self.name!r} must implement ramp_to_actuation() for grippers"
+            )
+        self.ramp_to(arr, max_vel=max_vel, settle_s=settle_s)
+
     def capabilities(self) -> dict[str, Any]:
         """JSON-serializable driver + embodiment capability snapshot."""
         caps = self.describe().to_capabilities()
         caps["driver"] = self.name
         caps["read_only"] = bool(self.read_only)
+        try:
+            caps["actuators"] = [spec.to_dict() for spec in self.actuation_spec()]
+        except Exception:  # noqa: BLE001 - capability snapshot must stay JSON-safe
+            caps["actuators"] = []
         return caps
 
-    def observation_parts(self) -> set[str]:
-        """Extra state part names this driver can measure (beyond q/dq/last_action)."""
-        return set()
+    def scene_snapshot(self):
+        """Optional immutable scene snapshot for cameras / observation providers."""
+        return None
 
-    def observe_parts(self, parts: Any) -> dict[str, np.ndarray | None]:
-        """Returns the requested extra state parts; missing ones are omitted/None."""
-        return {}
-
-    def reset_episode(self) -> bool:
-        """Generic per-episode reset hook (simulation resets its scene); default no-op."""
+    def scene_set_body_state(
+        self,
+        name: str,
+        position: Any,
+        velocity: Any | None = None,
+        *,
+        quaternion: Any | None = None,
+    ) -> bool:
+        """Optional simulation scene control hook (e.g. drop a simulated ball)."""
         return False
 
     def mujoco_scene_snapshot(self):
-        """Optional ``(model, qpos, qvel, time)`` copy for offscreen MuJoCo rendering."""
-        return None
+        """Deprecated alias of :meth:`scene_snapshot`."""
+        return self.scene_snapshot()
 
     def __enter__(self):
         self.open()

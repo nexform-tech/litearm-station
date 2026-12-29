@@ -21,10 +21,11 @@ from typing import Any, Callable, Mapping
 import numpy as np
 
 from ..config import BUILTIN_DRIVER_PLUGINS, resolve_driver_plugin
-from .base import ArmDriver, DriverContext, DriverError, DriverPluginError, RobotDriver
+from .base import ActuatorSpec, ArmDriver, DriverContext, DriverError, DriverPluginError, RobotDriver
 from .fake import FakeArmDriver
 
 __all__ = [
+    "ActuatorSpec",
     "ArmDriver",
     "BUILTIN_DRIVER_PLUGINS",
     "DriverContext",
@@ -47,9 +48,9 @@ _FAKE_OPTION_KEYS = {
     "read_only",
     "q0",
     "control_dt",
-    "ball_pos",
-    "ball_vel",
     "embodiment",
+    "gripper_range",
+    "gripper",
 }
 
 

@@ -11,7 +11,12 @@ from litearm_driver_so101 import So101SimDriver
 from litearm_station.embodiment import get_embodiment
 from litearm_station.station.chunks import ChunkConfig, ChunkPlayer
 from litearm_station.station.controller import ControlConfig, StationController, StationState
-from litearm_station.station.tasks import GenericTask, map_action_row
+from litearm_station.station.tasks import (
+    EmbodimentTask,
+    legacy_embodiment_config,
+    map_action_row,
+    parse_state_spans,
+)
 
 READY = np.array([0.1, -0.2, 0.3, 0.0, 0.2, -0.1, 0.0])
 CENTER = np.array([0.44, 0.0, 0.36])
@@ -73,37 +78,38 @@ class ChunkPlayerTest(unittest.TestCase):
         self.assertTrue(player.needs_refresh(1.5))
 
 
-class GenericTaskTest(unittest.TestCase):
-    def test_generic_observation_uses_embodiment_and_schema(self) -> None:
-        desc = get_embodiment("so101")
-        task = GenericTask(desc, observation_schema={"parts": ["joint_pos", "joint_vel"]})
+class EmbodimentTaskLegacyTest(unittest.TestCase):
+    def test_legacy_schema_config_builds_observation(self) -> None:
+        config = legacy_embodiment_config({"parts": ["joint_pos", "joint_vel"]}, None, 6)
+        task = EmbodimentTask(6, parse_state_spans(config))
         self.assertEqual(task.observation_dim, 12)
-        obs = task.build_obs(
-            q=SO_READY, dq=np.ones(6), ready=SO_READY, ready_center=CENTER,
-            last_raw=np.zeros(6), ball_pos=None, ball_vel=None,
-        )
+        obs = task.build_obs(q=SO_READY, dq=np.ones(6))
         self.assertEqual(obs.shape, (12,))
         np.testing.assert_allclose(obs[:6], SO_READY)
         np.testing.assert_allclose(obs[6:], np.ones(6))
 
-    def test_centered_schema_and_declared_dim_validation(self) -> None:
-        desc = get_embodiment("so101")
-        task = GenericTask(desc, observation_schema={"center": True, "parts": ["joint_pos"]})
+    def test_embodiment_task_uses_observation_mapping(self) -> None:
+        config = {
+            "state": {"arm_q": [0, 6], "ext": [6, 8]},
+            "action": {"joint": [0, 6]},
+        }
+        task = EmbodimentTask.from_config(6, config)
         obs = task.build_obs(
-            q=SO_READY + 0.1, dq=np.zeros(6), ready=SO_READY, ready_center=CENTER,
-            last_raw=np.zeros(6), ball_pos=None, ball_vel=None,
+            observations={"arm_q": SO_READY + 0.1, "ext": np.array([1.0, 2.0])}
         )
-        np.testing.assert_allclose(obs, np.full(6, 0.1), atol=1e-6)
-        with self.assertRaises(Exception):
-            GenericTask(desc, observation_schema={"dim": 99, "parts": ["joint_pos"]})
+        np.testing.assert_allclose(obs[:6], SO_READY + 0.1, atol=1e-6)
+        np.testing.assert_allclose(obs[6:], [1.0, 2.0])
+        self.assertIsNone(task.build_obs(observations={"arm_q": SO_READY}))
 
-    def test_action_schema_mapping(self) -> None:
+    def test_action_schema_mapping_never_truncates(self) -> None:
         mapped = map_action_row(np.array([0.1, 0.2, 0.3]), joint_count=3, action_schema={"joint": 3})
         np.testing.assert_allclose(mapped, [0.1, 0.2, 0.3])
         mapped2 = map_action_row(
-            np.array([0.1, 0.2, 0.3, 0.4]), joint_count=3, action_schema={"arm": 4}
+            np.array([0.1, 0.2, 0.3, 0.4]), joint_count=4, action_schema={"joint": 4}
         )
-        np.testing.assert_allclose(mapped2, [0.1, 0.2, 0.3])
+        np.testing.assert_allclose(mapped2, [0.1, 0.2, 0.3, 0.4])
+        with self.assertRaises(Exception):
+            map_action_row(np.array([0.1, 0.2, 0.3, 0.4]), joint_count=3, action_schema={"arm": 4})
         with self.assertRaises(Exception):
             map_action_row(np.array([0.1]), joint_count=3)
 
@@ -115,12 +121,12 @@ class GenericControllerTest(unittest.TestCase):
         clock = FakeClock()
         rows = np.full((4, 6), 0.5)
         policy = CountingPolicy(rows=rows, action_hz=10.0)
-        task = GenericTask(get_embodiment("so101"))
+        task = EmbodimentTask(6, [("arm_q", 0, 6), ("arm_dq", 6, 12)])
         cfg = ControlConfig(
-            control_hz=50.0, max_speed=0.5, span=np.full(6, 0.25),
+            control_hz=50.0, max_speed=0.5,
             watchdog_timeout_s=0.5, chunk_hold_s=0.2, chunk_decelerate_s=0.4, chunk_timeout_s=0.8,
         )
-        ctrl = StationController(driver, SO_READY, CENTER, cfg, policy=policy, clock=clock, task=task)
+        ctrl = StationController(driver, SO_READY, cfg, policy=policy, clock=clock, task=task)
         ctrl.start()
         # Chunk duration = 4/10 = 0.4s; refresh only near end.
         for i in range(10):
@@ -129,7 +135,8 @@ class GenericControllerTest(unittest.TestCase):
             self.assertTrue(res.active)
             self.assertEqual(res.chunk_phase, "fresh")
         self.assertEqual(policy.calls, 1, "cached chunk must not call the model every tick")
-        self.assertLessEqual(np.max(np.abs(ctrl.target - SO_READY)), 0.25 + 1e-6)
+        self.assertTrue(np.all(ctrl.target >= ctrl.limits[:, 0] - 1e-9))
+        self.assertTrue(np.all(ctrl.target <= ctrl.limits[:, 1] + 1e-9))
 
         # Stop returning chunks and let the starvation policy take over.
         policy.rows = None
@@ -158,13 +165,13 @@ class GenericControllerTest(unittest.TestCase):
                 return np.full((2, 6), 0.2, dtype=np.float32)
             raise PolicyUnavailable("timeout")
 
-        task = GenericTask(get_embodiment("so101"))
+        task = EmbodimentTask(6, [("arm_q", 0, 6), ("arm_dq", 6, 12)])
         cfg = ControlConfig(
-            control_hz=50.0, max_speed=0.5, span=np.full(6, 0.25),
+            control_hz=50.0, max_speed=0.5,
             chunk_hold_s=0.1, chunk_decelerate_s=0.2, chunk_timeout_s=0.4,
             policy_action_hz=10.0,
         )
-        ctrl = StationController(driver, SO_READY, CENTER, cfg, policy=policy, clock=clock, task=task)
+        ctrl = StationController(driver, SO_READY, cfg, policy=policy, clock=clock, task=task)
         ctrl.start()
         phases = []
         for i in range(60):
@@ -185,11 +192,11 @@ class GenericControllerTest(unittest.TestCase):
         clock = FakeClock()
         policy = CountingPolicy(rows=np.full((4, 6), 0.1), action_hz=10.0)
         cfg = ControlConfig(
-            control_hz=50.0, max_speed=0.5, span=np.full(6, 0.25), watchdog_timeout_s=0.3,
+            control_hz=50.0, max_speed=0.5, watchdog_timeout_s=0.3,
         )
         ctrl = StationController(
-            driver, SO_READY, CENTER, cfg, policy=policy, clock=clock,
-            task=GenericTask(get_embodiment("so101")),
+            driver, SO_READY, cfg, policy=policy, clock=clock,
+            task=EmbodimentTask(6, [("arm_q", 0, 6), ("arm_dq", 6, 12)]),
         )
         ctrl.start()
         clock.t = 0.02

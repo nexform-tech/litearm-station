@@ -9,7 +9,7 @@ from unittest import mock
 
 import numpy as np
 
-from litearm_station.config import ArmConfig, CameraConfig, Credentials, StationConfig
+from litearm_station.config import ArmConfig, CameraConfig, Credentials, ObservationConfig, StationConfig
 from litearm_station.drivers.fake import FakeArmDriver
 from litearm_station.gui.service import StationService
 from litearm_station.policy_client import EmbodimentSpec, PolicyFatal, RemoteEmbodimentPolicy
@@ -101,16 +101,15 @@ class EmbodimentSpecTest(unittest.TestCase):
 class EmbodimentTaskTest(unittest.TestCase):
     def test_builds_flat_state_vector_from_observations(self) -> None:
         task = EmbodimentTask.from_config(7, EMBODIMENT)
-        self.assertEqual(task.required_state_parts(), {"ball_pos", "ball_vel"})
+        self.assertIn("ball_pos", task.required_state_parts())
         obs = task.build_obs(
-            q=np.arange(7, dtype=float),
-            dq=np.ones(7),
-            ready=READY,
-            ready_center=CENTER,
-            last_raw=np.zeros(7),
-            ball_pos=None,
-            ball_vel=None,
-            observations={"ball_pos": np.array([0.4, 0.0, 0.3]), "ball_vel": np.array([0.0, 0.0, -1.0])},
+            observations={
+                "arm_q": np.arange(7, dtype=float),
+                "arm_dq": np.ones(7),
+                "ball_pos": np.array([0.4, 0.0, 0.3]),
+                "ball_vel": np.array([0.0, 0.0, -1.0]),
+                "last_action": np.zeros(7),
+            }
         )
         self.assertIsNotNone(obs)
         self.assertEqual(obs.shape, (27,))
@@ -120,14 +119,11 @@ class EmbodimentTaskTest(unittest.TestCase):
     def test_missing_part_returns_none(self) -> None:
         task = EmbodimentTask.from_config(7, EMBODIMENT)
         obs = task.build_obs(
-            q=np.zeros(7),
-            dq=np.zeros(7),
-            ready=READY,
-            ready_center=CENTER,
-            last_raw=np.zeros(7),
-            ball_pos=None,
-            ball_vel=None,
-            observations={},
+            observations={
+                "arm_q": np.zeros(7),
+                "arm_dq": np.zeros(7),
+                "last_action": np.zeros(7),
+            }
         )
         self.assertIsNone(obs)
 
@@ -172,6 +168,7 @@ class RemoteEmbodimentPolicyTest(unittest.TestCase):
 
 class RequiredPolicy:
     required_state_parts = ["ball_pos", "ball_vel"]
+    embodiment_config = EMBODIMENT
     dream_client = None
     stats = None
 
@@ -180,6 +177,48 @@ class RequiredPolicy:
 
     def close(self):
         return None
+
+
+class _FakeObservationEntryPoint:
+    def __init__(self, name: str, factory) -> None:
+        self.name = name
+        self.value = f"tests:{name}"
+        self._factory = factory
+
+    def load(self):
+        return self._factory
+
+
+class _BallPartsProvider:
+    name = "fake-ball"
+
+    def __init__(self) -> None:
+        self.reset_calls = 0
+
+    def open(self, ctx) -> None:
+        self.ctx = ctx
+
+    def close(self) -> None:
+        pass
+
+    def provides(self):
+        return {"ball_pos": 3, "ball_vel": 3}
+
+    def read(self, parts, *, now):
+        from litearm_station.observations import ObservationSample
+
+        out = {}
+        if "ball_pos" in parts:
+            out["ball_pos"] = ObservationSample(
+                np.array([0.44, 0.0, 0.4]), timestamp=now, age_s=0.0
+            )
+        if "ball_vel" in parts:
+            out["ball_vel"] = ObservationSample(np.zeros(3), timestamp=now, age_s=0.0)
+        return out
+
+    def reset_episode(self) -> bool:
+        self.reset_calls += 1
+        return True
 
 
 class PreflightTest(unittest.TestCase):
@@ -223,19 +262,25 @@ class PreflightTest(unittest.TestCase):
         finally:
             service.shutdown()
 
-    def test_start_allowed_when_driver_provides_required_parts(self) -> None:
+    def test_start_allowed_when_provider_supplies_required_parts(self) -> None:
+        import litearm_station.observations as obs_mod
+
         creds = Credentials(api_key="lta_key", api_url="http://localhost:3000")
-        driver = FakeArmDriver(
-            q0=READY, ball_pos=np.array([0.44, 0.0, 0.4]), ball_vel=np.zeros(3)
-        )
-        service = StationService(
-            self._cfg(), creds, driver=driver, policy_factory=lambda: RequiredPolicy(),
-            live_enabled=False, local=True,
-        )
-        service.start()
+        cfg = self._cfg()
+        cfg.observations["ball"] = ObservationConfig(plugin="fake-ball")
+        provider = _BallPartsProvider()
+        entry = _FakeObservationEntryPoint("fake-ball", lambda ctx: provider)
+        driver = FakeArmDriver(q0=READY)
+        with mock.patch.object(obs_mod, "observation_entry_points", return_value=[entry]):
+            service = StationService(
+                cfg, creds, driver=driver, policy_factory=lambda: RequiredPolicy(),
+                live_enabled=False, local=True,
+            )
+            service.start()
         try:
             res = service.command("start")
             self.assertTrue(res["ok"], res)
+            self.assertGreaterEqual(provider.reset_calls, 1)
         finally:
             service.shutdown()
 

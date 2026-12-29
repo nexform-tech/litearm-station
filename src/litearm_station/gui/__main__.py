@@ -126,10 +126,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     def policy_factory(*, selection=None):
         svc = service_holder["service"]
         _, arm = cfg.primary_arm()
-        ready = np.asarray(arm.home, dtype=float)
+        controller = svc.controller
+        ready = (
+            np.asarray(controller.ready, dtype=float)
+            if controller is not None
+            else np.asarray(arm.home, dtype=float)
+        )
         arm_cfg = getattr(svc.driver, "_arm_cfg", None)
         return default_gui_policy_factory(
-            cfg, creds, ready, resolve_ready_center(cfg, arm_cfg), selection
+            cfg,
+            creds,
+            ready,
+            resolve_ready_center(cfg, arm_cfg),
+            selection,
+            actuation_spec=getattr(svc, "_actuation", None),
+            action_width=(controller.action_dim if controller is not None else None),
+            camera_manager=getattr(svc, "_camera_manager", None),
         )
 
     service = StationService(

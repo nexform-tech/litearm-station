@@ -199,17 +199,19 @@ class RobotConfig:
 class StationSettings:
     control_hz: float = 50.0
     max_speed: float = 1.0
-    action_scale: float = 0.85
-    ema_alpha: float = 0.3
-    bounce_span: list[float] | None = None
     heartbeat_interval_s: float = 2.0
     lease_ttl_s: float = 15.0
     heartbeat_timeout_s: float = 10.0
     watchdog_timeout_s: float = 0.5
     safe_stop: str = "home"
+    # Generic optional low-pass smoothing applied by the core safety path.
+    # 1.0 disables smoothing; task-specific normalization/EMA lives in action adapters.
+    control_ema_alpha: float = 1.0
+    # -- legacy (migration period) fields; moved to action/observation plugin configs --
+    action_scale: float = 0.85
+    ema_alpha: float = 0.3
+    bounce_span: list[float] | None = None
     ready_center: list[float] | None = None
-    # Ball toss on Start/Reset (drivers that simulate the ball): height above the paddle
-    # center and optional initial velocity in m/s.
     ball_drop_height_m: float = 0.25
     ball_drop_velocity: list[float] | None = None
 
@@ -217,7 +219,12 @@ class StationSettings:
 @dataclass
 class ArmConfig:
     port: str = ""
+    # Home pose length is validated against the driver's actuation spec (at runtime)
+    # or the registered embodiment description (at config-load time).
     home: list[float] = field(default_factory=lambda: [0.0] * 7)
+    # Optional gripper home target (actuator name -> value).
+    gripper_home: float | None = None
+    # Legacy LiteArm plugin tuning; prefer driver.config for new configurations.
     kp_scale: float = 1.0
     kd_scale: float = 1.0
     require_grip: bool = True
@@ -263,6 +270,14 @@ class PolicyConfig:
     chunk_hold_s: float = 0.2
     chunk_decelerate_s: float = 0.5
     chunk_timeout_s: float = 1.0
+    # Video frames sent to the model: capture rate cap, freshness limit and role->camera map.
+    camera_hz: float = 10.0
+    video_max_age_s: float = 0.3
+    video_roles: dict[str, str] = field(default_factory=dict)
+    require_video_roles: list[str] = field(default_factory=list)
+    # Action adapter selection/configuration (empty -> resolve from (embodiment, action_space)).
+    action_adapter: str = ""
+    action_adapter_config: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -283,6 +298,27 @@ class LiveConfig:
     face_blur: bool = False
     # True: the page shows the model the station runs and offers no model choice.
     model_fixed: bool = True
+
+
+@dataclass
+class ObservationConfig:
+    """Observation-provider plugin entry (``station.yaml`` ``observations.<name>``)."""
+
+    plugin: str = ""
+    config: dict[str, Any] = field(default_factory=dict)
+    enabled: bool = True
+
+
+# Alias kept for code/tests that use the plural container name.
+ObservationsConfig = ObservationConfig
+
+
+@dataclass
+class ActionConfig:
+    """Action-adapter plugin entry (``station.yaml`` ``actions.<name>``)."""
+
+    config: dict[str, Any] = field(default_factory=dict)
+    enabled: bool = True
 
 
 @dataclass
@@ -320,6 +356,8 @@ class StationConfig:
     policy: PolicyConfig = field(default_factory=PolicyConfig)
     live: LiveConfig = field(default_factory=LiveConfig)
     driver: DriverConfig = field(default_factory=DriverConfig)
+    observations: dict[str, ObservationConfig] = field(default_factory=dict)
+    actions: dict[str, ActionConfig] = field(default_factory=dict)
 
     def primary_arm(self) -> tuple[str, ArmConfig]:
         if not self.arms:
@@ -353,7 +391,7 @@ def config_from_dict(data: Any) -> StationConfig:
         raise ConfigError(f"station.yaml: unsupported version {version!r} (expected 1)")
     allowed = {
         "version", "platform", "robot", "station", "arms",
-        "cameras", "policy", "live", "driver",
+        "cameras", "policy", "live", "driver", "observations", "actions",
     }
     unknown = sorted(set(data.keys()) - allowed)
     if unknown:
@@ -375,6 +413,22 @@ def config_from_dict(data: Any) -> StationConfig:
         for name, value in cameras_raw.items()
     }
 
+    observations_raw = data.get("observations") or {}
+    if not isinstance(observations_raw, Mapping):
+        raise ConfigError("station.yaml: observations must be a mapping")
+    observations = {
+        str(name): _parse_observation_entry(name, value)
+        for name, value in observations_raw.items()
+    }
+
+    actions_raw = data.get("actions") or {}
+    if not isinstance(actions_raw, Mapping):
+        raise ConfigError("station.yaml: actions must be a mapping")
+    actions = {
+        str(name): _dataclass_from_mapping(ActionConfig, value, f"actions.{name}")
+        for name, value in actions_raw.items()
+    }
+
     cfg = StationConfig(
         version=1,
         platform=_dataclass_from_mapping(PlatformConfig, data.get("platform"), "platform"),
@@ -385,9 +439,83 @@ def config_from_dict(data: Any) -> StationConfig:
         policy=_dataclass_from_mapping(PolicyConfig, data.get("policy"), "policy"),
         live=_dataclass_from_mapping(LiveConfig, data.get("live"), "live"),
         driver=_dataclass_from_mapping(DriverConfig, data.get("driver"), "driver"),
+        observations=observations,
+        actions=actions,
     )
+    station_raw = data.get("station")
+    if isinstance(station_raw, Mapping):
+        legacy_keys = sorted(
+            set(station_raw.keys())
+            & {
+                "action_scale",
+                "ema_alpha",
+                "bounce_span",
+                "ready_center",
+                "ball_drop_height_m",
+                "ball_drop_velocity",
+            }
+        )
+        if legacy_keys:
+            try:
+                object.__setattr__(cfg.station, "_legacy_keys", legacy_keys)
+            except Exception:  # noqa: BLE001
+                pass
     validate_station_config(cfg)
     return cfg
+
+
+def migration_warnings(cfg: StationConfig) -> list[str]:
+    """Deprecation messages for legacy station fields migrated to plugins."""
+    st = cfg.station
+    keys = getattr(st, "_legacy_keys", None)
+    if keys is None:
+        keys = [
+            name
+            for name, condition in (
+                ("bounce_span", st.bounce_span is not None),
+                ("ready_center", st.ready_center is not None),
+                ("ball_drop_velocity", st.ball_drop_velocity is not None),
+                ("action_scale", abs(st.action_scale - 0.85) > 1e-12),
+                ("ema_alpha", abs(st.ema_alpha - 0.3) > 1e-12),
+            )
+            if condition
+        ]
+    out: list[str] = []
+    for key in keys:
+        if key in ("bounce_span", "action_scale", "ema_alpha"):
+            out.append(
+                f"station.{key} is deprecated; configure it in the action adapter plugin "
+                "config (actions.<adapter>.config) instead"
+            )
+        elif key in ("ball_drop_height_m", "ball_drop_velocity", "ready_center"):
+            out.append(
+                f"station.{key} is deprecated; configure it in the observation provider "
+                "plugin config (observations.<name>.config) instead"
+            )
+    return out
+
+
+def _parse_observation_entry(name: str, value: Any) -> ObservationConfig:
+    if isinstance(value, str):
+        return ObservationConfig(plugin=value)
+    if not isinstance(value, Mapping):
+        raise ConfigError(f"station.yaml: observations.{name} must be a mapping or plugin name")
+    allowed = {"plugin", "config", "enabled"}
+    unknown = sorted(set(value.keys()) - allowed)
+    if unknown:
+        raise ConfigError(
+            f"station.yaml: unknown key(s) in observations.{name}: {', '.join(unknown)}"
+        )
+    cfg = value.get("config") or {}
+    if not isinstance(cfg, Mapping):
+        raise ConfigError(f"station.yaml: observations.{name}.config must be a mapping")
+    enabled = value.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ConfigError(f"station.yaml: observations.{name}.enabled must be a boolean")
+    plugin = value.get("plugin", "")
+    if not isinstance(plugin, str):
+        raise ConfigError(f"station.yaml: observations.{name}.plugin must be a string")
+    return ObservationConfig(plugin=plugin, config=dict(cfg), enabled=enabled)
 
 
 def validate_station_config(cfg: StationConfig) -> None:
@@ -400,6 +528,10 @@ def validate_station_config(cfg: StationConfig) -> None:
         raise ConfigError(f"station.action_scale must be in (0, 1.0], got {st.action_scale}")
     if not 0 < st.ema_alpha <= 1.0:
         raise ConfigError(f"station.ema_alpha must be in (0, 1.0], got {st.ema_alpha}")
+    if not 0 < st.control_ema_alpha <= 1.0:
+        raise ConfigError(
+            f"station.control_ema_alpha must be in (0, 1.0], got {st.control_ema_alpha}"
+        )
     if st.safe_stop not in VALID_SAFE_STOP:
         raise ConfigError(f"station.safe_stop must be one of {VALID_SAFE_STOP}, got {st.safe_stop!r}")
     if st.bounce_span is not None:
@@ -432,6 +564,40 @@ def validate_station_config(cfg: StationConfig) -> None:
             raise ConfigError(f"policy.{name} must be a non-negative number")
     if cfg.policy.chunk_timeout_s < cfg.policy.chunk_hold_s + cfg.policy.chunk_decelerate_s:
         raise ConfigError("policy.chunk_timeout_s must be >= chunk_hold_s + chunk_decelerate_s")
+    if not isinstance(cfg.policy.camera_hz, (int, float)) or isinstance(cfg.policy.camera_hz, bool) or not 0 < cfg.policy.camera_hz <= 120:
+        raise ConfigError("policy.camera_hz must be in (0, 120]")
+    if not isinstance(cfg.policy.video_max_age_s, (int, float)) or isinstance(cfg.policy.video_max_age_s, bool) or cfg.policy.video_max_age_s <= 0:
+        raise ConfigError("policy.video_max_age_s must be > 0")
+    if not isinstance(cfg.policy.video_roles, Mapping):
+        raise ConfigError("policy.video_roles must be a mapping of video role -> camera name")
+    for role, camera in cfg.policy.video_roles.items():
+        if not isinstance(role, str) or not role or not isinstance(camera, str) or not camera:
+            raise ConfigError("policy.video_roles keys and values must be non-empty strings")
+        if camera not in cfg.cameras:
+            raise ConfigError(
+                f"policy.video_roles.{role} names unknown camera {camera!r}"
+            )
+    if not isinstance(cfg.policy.require_video_roles, (list, tuple)):
+        raise ConfigError("policy.require_video_roles must be a list of video roles")
+    for role in cfg.policy.require_video_roles:
+        if not isinstance(role, str) or not role:
+            raise ConfigError("policy.require_video_roles must list non-empty role names")
+    if not isinstance(cfg.policy.action_adapter, str):
+        raise ConfigError("policy.action_adapter must be a string")
+    if not isinstance(cfg.policy.action_adapter_config, Mapping):
+        raise ConfigError("policy.action_adapter_config must be a mapping")
+    for section, entries in (("observations", cfg.observations), ("actions", cfg.actions)):
+        if not isinstance(entries, Mapping):
+            raise ConfigError(f"station.yaml: {section} must be a mapping")
+        for name, entry in entries.items():
+            if not isinstance(entry, (ObservationConfig, ActionConfig)):
+                raise ConfigError(f"station.yaml: {section}.{name} has an invalid entry")
+            if not isinstance(entry.config, Mapping):
+                raise ConfigError(f"station.yaml: {section}.{name}.config must be a mapping")
+            if not isinstance(entry.enabled, bool):
+                raise ConfigError(f"station.yaml: {section}.{name}.enabled must be a boolean")
+            if section == "observations" and not isinstance(entry.plugin, str):
+                raise ConfigError(f"station.yaml: observations.{name}.plugin must be a string")
     if not isinstance(cfg.station.ball_drop_height_m, (int, float)) or cfg.station.ball_drop_height_m < 0:
         raise ConfigError("station.ball_drop_height_m must be a non-negative number")
     if cfg.station.ball_drop_velocity is not None:
@@ -439,9 +605,15 @@ def validate_station_config(cfg: StationConfig) -> None:
             isinstance(v, (int, float)) for v in cfg.station.ball_drop_velocity
         ):
             raise ConfigError("station.ball_drop_velocity must be 3 numbers")
-    expected_home = expected_joint_count(cfg.robot.embodiment)
     for name, arm in cfg.arms.items():
-        if len(arm.home) != expected_home or not all(isinstance(v, (int, float)) for v in arm.home):
+        if (
+            not isinstance(arm.home, (list, tuple))
+            or len(arm.home) < 1
+            or not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in arm.home)
+        ):
+            raise ConfigError(f"arms.{name}.home must be a list of numbers")
+        expected_home = expected_joint_count(cfg.robot.embodiment, len(arm.home))
+        if len(arm.home) != expected_home:
             raise ConfigError(f"arms.{name}.home must be {expected_home} numbers")
     validate_driver_config(cfg.driver)
     for name, cam in cfg.cameras.items():
@@ -449,18 +621,17 @@ def validate_station_config(cfg: StationConfig) -> None:
     validate_live_config(cfg)
 
 
-EMBODIMENT_JOINT_COUNTS = {
-    "litearm-pingpong": 7,
-    "litearm": 7,
-    "fake-7dof": 7,
-    "generic-7dof": 7,
-    "so101": 6,
-    "so101-sim": 6,
-}
+def expected_joint_count(embodiment: str | None, fallback: int = 7) -> int:
+    """Joint count from the registered embodiment description (no hard-coded table)."""
+    key = (embodiment or "").strip()
+    if not key:
+        return max(1, int(fallback))
+    try:
+        from .embodiment import resolve_embodiment
 
-
-def expected_joint_count(embodiment: str | None) -> int:
-    return EMBODIMENT_JOINT_COUNTS.get((embodiment or "").strip(), 7)
+        return int(resolve_embodiment(key, joint_count=max(1, int(fallback))).joint_count)
+    except Exception:  # noqa: BLE001 - unknown embodiment falls back to the given width
+        return max(1, int(fallback))
 
 
 def validate_driver_config(driver: DriverConfig) -> None:
@@ -575,6 +746,8 @@ def config_to_dict(cfg: StationConfig) -> dict[str, Any]:
         "policy": _dump_dataclass(cfg.policy),
         "live": _dump_dataclass(cfg.live),
         "driver": _dump_dataclass(cfg.driver),
+        "observations": {name: _dump_dataclass(entry) for name, entry in cfg.observations.items()},
+        "actions": {name: _dump_dataclass(entry) for name, entry in cfg.actions.items()},
     }
 
 
@@ -602,8 +775,27 @@ def save_station_config(cfg: StationConfig, path: Path | None = None) -> Path:
     return target
 
 
+def video_role_map(cfg: StationConfig) -> dict[str, str]:
+    """Effective ``video.<role> -> camera name`` mapping (explicit or role/name match)."""
+    mapping: dict[str, str] = {}
+    for role, name in (cfg.policy.video_roles or {}).items():
+        if name in cfg.cameras:
+            mapping[str(role)] = str(name)
+    for name, cam in cfg.cameras.items():
+        role = (getattr(cam, "role", "") or "").strip()
+        if role and role not in mapping:
+            mapping[role] = name
+        if name not in mapping:
+            mapping[name] = name
+    return mapping
+
+
 def capabilities(cfg: StationConfig) -> dict[str, Any]:
-    """Capability snapshot sent on register and heartbeat."""
+    """Capability snapshot sent on register and heartbeat.
+
+    Runtime-only entries (``actuators``, ``observation_parts``) are filled in by
+    the service once the driver and observation pipeline are open.
+    """
     cameras = list(cfg.cameras.keys())
     caps: dict[str, Any] = {
         "embodiment": cfg.robot.embodiment,
@@ -612,6 +804,21 @@ def capabilities(cfg: StationConfig) -> dict[str, Any]:
         "driver_mode": cfg.driver.mode,
         "driver_plugin": resolve_driver_plugin(cfg.driver),
         "station_version": STATION_VERSION,
+        "actuators": [],
+        "observation_parts": {},
+        "observation_plugins": [
+            entry.plugin or name for name, entry in cfg.observations.items() if entry.enabled
+        ],
+        "action_adapter": cfg.policy.action_adapter or "",
+        "video_roles": video_role_map(cfg),
+        "camera_sources": {
+            name: {
+                "role": getattr(cam, "role", "") or "",
+                "type": getattr(cam, "type", "") or "",
+                "device": getattr(cam, "device", "") or "",
+            }
+            for name, cam in cfg.cameras.items()
+        },
     }
     if cfg.policy.checkpoint:
         caps["policy_checkpoint"] = cfg.policy.checkpoint

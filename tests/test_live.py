@@ -16,6 +16,7 @@ from litearm_station.config import (
     CameraConfig,
     ConfigError,
     Credentials,
+    ObservationConfig,
     StationConfig,
     capabilities,
     config_from_dict,
@@ -609,21 +610,51 @@ class ServiceLiveAndBallTest(unittest.TestCase):
         return cfg
 
     def test_start_and_reset_toss_ball_and_live_updates(self) -> None:
+        import litearm_station.observations as obs_mod
+
         cfg = self._cfg()
+        cfg.observations["ball"] = ObservationConfig(plugin="fake-ball")
         creds = Credentials(api_key="lta_key", api_url="http://localhost:3000")
-        driver = FakeArmDriver(
-            max_joint_speed=0.5,
-            ball_pos=np.array([0.44, 0.0, 0.50]),
-            ball_vel=np.array([0.0, 0.0, 0.0]),
-        )
+        driver = FakeArmDriver(max_joint_speed=0.5)
         tossed: list[bool] = []
-        original_reset = driver.reset_episode
 
-        def reset_episode():
-            tossed.append(True)
-            return original_reset()
+        class _Provider:
+            name = "fake-ball"
 
-        driver.reset_episode = reset_episode  # type: ignore[method-assign]
+            def open(self, ctx):
+                self.ctx = ctx
+
+            def close(self):
+                pass
+
+            def provides(self):
+                return {"ball_pos": 3, "ball_vel": 3}
+
+            def read(self, parts, *, now):
+                from litearm_station.observations import ObservationSample
+
+                out = {}
+                if "ball_pos" in parts:
+                    out["ball_pos"] = ObservationSample(
+                        np.array([0.44, 0.0, 0.50]), timestamp=now, age_s=0.0
+                    )
+                if "ball_vel" in parts:
+                    out["ball_vel"] = ObservationSample(np.zeros(3), timestamp=now, age_s=0.0)
+                return out
+
+            def reset_episode(self):
+                tossed.append(True)
+                return True
+
+        provider = _Provider()
+
+        class _EntryPoint:
+            name = "fake-ball"
+            value = "tests:fake-ball"
+
+            def load(self):
+                return lambda ctx: provider
+
         created: list[FakeBridge] = []
 
         def factory(service):
@@ -631,19 +662,21 @@ class ServiceLiveAndBallTest(unittest.TestCase):
             created.append(bridge)
             return bridge
 
-        service = StationService(
-            cfg, creds, client=FakePlatformClient(), driver=driver,
-            policy_factory=lambda: (lambda obs: np.zeros(7)),
-            live_enabled=True, live_bridge_factory=factory,
-        )
-        service.start()
+        from unittest import mock
+
+        with mock.patch.object(obs_mod, "observation_entry_points", return_value=[_EntryPoint()]):
+            service = StationService(
+                cfg, creds, client=FakePlatformClient(), driver=driver,
+                policy_factory=lambda: (lambda obs: np.zeros(7)),
+                live_enabled=True, live_bridge_factory=factory,
+            )
+            service.start()
         try:
             self.assertEqual(len(created), 1)
             self.assertIs(service.live, created[0])
             self.assertTrue(service.command("start")["ok"])
             time.sleep(0.15)
-            ball = driver.observe_parts(["ball_pos", "ball_vel"])
-            self.assertIsNotNone(ball.get("ball_pos"))
+            self.assertIn("fake-ball", service._pipeline.provider_names)
             self.assertEqual(len(tossed), 1)
             self.assertTrue(created[0].updates)
             self.assertEqual(created[0].updates[-1]["status"], "running")

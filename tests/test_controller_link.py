@@ -70,14 +70,12 @@ class ControllerTest(unittest.TestCase):
         cfg = ControlConfig(
             control_hz=50.0,
             max_speed=max_speed,
-            action_scale=0.85,
-            ema_alpha=0.3,
-            span=SPAN,
+            ema_alpha=1.0,
             watchdog_timeout_s=0.5,
             safe_stop=safe_stop,
         )
         clock = clock or FakeClock()
-        ctrl = StationController(driver, READY, CENTER, cfg, policy=policy, clock=clock, dry_run=dry_run)
+        ctrl = StationController(driver, READY, cfg, policy=policy, clock=clock, dry_run=dry_run)
         return driver, ctrl, clock
 
     def test_ema_and_limits(self) -> None:
@@ -93,24 +91,24 @@ class ControllerTest(unittest.TestCase):
         policy = ZeroPolicy()
         driver, ctrl, clock = self._make(policy=policy, max_speed=0.5)
         ctrl.start()
-        res = ctrl.tick(READY, np.zeros(7), ball_pos=CENTER + [0, 0, 0.2], ball_vel=[0, 0, -0.1], now=0.0)
+        res = ctrl.tick(READY, np.zeros(7), now=0.0)
         self.assertTrue(res.active)
         self.assertEqual(policy.calls, 1)
         delta = np.max(np.abs(res.target - READY))
         self.assertLessEqual(delta, 0.5 * 0.02 + 1e-9)
-        # Repeated steps stay inside the safe window.
+        # Repeated steps stay inside the actuator limits.
         t = 0.0
         for _ in range(200):
             t += 0.02
-            res = ctrl.tick(READY, np.zeros(7), ball_pos=CENTER + [0, 0, 0.2], ball_vel=[0, 0, -0.1], now=t)
-        self.assertTrue(np.all(res.target <= READY + SPAN + 1e-9))
-        self.assertTrue(np.all(res.target >= READY - SPAN - 1e-9))
+            res = ctrl.tick(READY, np.zeros(7), now=t)
+        self.assertTrue(np.all(res.target <= ctrl.limits[:, 1] + 1e-9))
+        self.assertTrue(np.all(res.target >= ctrl.limits[:, 0] - 1e-9))
 
     def test_watchdog_triggers_safe_stop(self) -> None:
         driver, ctrl, clock = self._make(policy=ZeroPolicy())
         ctrl.start()
-        ctrl.tick(READY, np.zeros(7), ball_pos=CENTER, ball_vel=[0, 0, 0], now=0.0)
-        res = ctrl.tick(READY, np.zeros(7), ball_pos=CENTER, ball_vel=[0, 0, 0], now=1.0)
+        ctrl.tick(READY, np.zeros(7), now=0.0)
+        res = ctrl.tick(READY, np.zeros(7), now=1.0)
         self.assertEqual(ctrl.state, StationState.SAFE_STOP)
         self.assertIn("watchdog", res.reason)
         # safe_stop=home ramped to ready
@@ -122,13 +120,13 @@ class ControllerTest(unittest.TestCase):
 
         driver, ctrl, _ = self._make(policy=bad_policy, safe_stop="off")
         ctrl.start()
-        res = ctrl.tick(READY, np.zeros(7), ball_pos=CENTER, ball_vel=[0, 0, 0], now=0.0)
+        res = ctrl.tick(READY, np.zeros(7), now=0.0)
         self.assertEqual(ctrl.state, StationState.SAFE_STOP)
         self.assertIn("policy fatal", res.reason)
         self.assertTrue(driver.torque_is_off)
         # Later idle ticks must not re-enable torque or send ready targets.
         commands_before = len(driver.commands)
-        ctrl.tick(READY, np.zeros(7), ball_pos=CENTER, ball_vel=[0, 0, 0], now=0.02)
+        ctrl.tick(READY, np.zeros(7), now=0.02)
         self.assertEqual(len(driver.commands), commands_before)
 
     def test_policy_unavailable_starves_then_stops(self) -> None:
@@ -138,16 +136,16 @@ class ControllerTest(unittest.TestCase):
         driver, ctrl, _ = self._make(policy=unavailable)
         ctrl.start()
         for i in range(5):
-            res = ctrl.tick(READY, np.zeros(7), ball_pos=CENTER, ball_vel=[0, 0, 0], now=i * 0.02)
+            res = ctrl.tick(READY, np.zeros(7), now=i * 0.02)
             self.assertEqual(ctrl.state, StationState.RUNNING)
-        res = ctrl.tick(READY, np.zeros(7), ball_pos=CENTER, ball_vel=[0, 0, 0], now=5 * 0.02)
+        res = ctrl.tick(READY, np.zeros(7), now=5 * 0.02)
         self.assertEqual(ctrl.state, StationState.SAFE_STOP)
         self.assertIn("starvation", res.reason)
 
     def test_dry_run_never_commands(self) -> None:
         driver, ctrl, _ = self._make(policy=ZeroPolicy(), dry_run=True)
         for i in range(5):
-            res = ctrl.tick(READY, np.zeros(7), ball_pos=CENTER, ball_vel=[0, 0, 0], now=i * 0.02)
+            res = ctrl.tick(READY, np.zeros(7), now=i * 0.02)
             self.assertFalse(res.active)
         self.assertEqual(driver.commands, [])
         with self.assertRaises(Exception):

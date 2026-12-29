@@ -112,6 +112,7 @@ def _devices(sub) -> None:
 def _doctor(sub) -> None:
     p = sub.add_parser("doctor", help="Check key, platform, hardware, policy endpoint, RTT")
     p.add_argument("--skip-policy", action="store_true")
+    p.add_argument("--model", default="", help="Check a model's embodiment_config against this station")
 
 
 def _robot(sub) -> None:
@@ -353,7 +354,7 @@ def _cmd_doctor(args) -> int:
     from .doctor import run_doctor
 
     creds, cfg, _, _ = _load(args)
-    return run_doctor(cfg, creds, skip_policy=args.skip_policy)
+    return run_doctor(cfg, creds, skip_policy=args.skip_policy, model=(args.model or None))
 
 
 # -- robot -------------------------------------------------------------------------
