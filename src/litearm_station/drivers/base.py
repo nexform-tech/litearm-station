@@ -14,8 +14,9 @@ adapt the legacy joint methods.  A driver that advertises grippers in
 ``actuation_spec()`` must override the actuation methods (the legacy adapter
 refuses to silently drop gripper commands).
 
-Observation parts, scene reset side effects and task semantics live outside the
-driver (observation-provider plugins and action-adapter plugins).
+Drivers may optionally expose extra local state parts (for example a simulation
+scene value) through ``local_state_parts()`` / ``read_local_state_parts()``; the
+core only requests part names declared by the model's ``embodiment_config``.
 
 External drivers are created through :func:`litearm_station.drivers.create_driver`.
 """
@@ -232,23 +233,20 @@ class RobotDriver(ABC):
         return caps
 
     def scene_snapshot(self):
-        """Optional immutable scene snapshot for cameras / observation providers."""
+        """Optional immutable scene snapshot for camera plugins."""
         return None
 
-    def scene_set_body_state(
-        self,
-        name: str,
-        position: Any,
-        velocity: Any | None = None,
-        *,
-        quaternion: Any | None = None,
-    ) -> bool:
-        """Optional simulation scene control hook (e.g. drop a simulated ball)."""
-        return False
+    def local_state_parts(self) -> dict[str, int]:
+        """Optional extra state parts this driver can supply locally (name -> width)."""
+        return {}
 
-    def mujoco_scene_snapshot(self):
-        """Deprecated alias of :meth:`scene_snapshot`."""
-        return self.scene_snapshot()
+    def read_local_state_parts(self, parts=None) -> dict[str, Any]:
+        """Read configured local state parts; drivers without local state raise."""
+        raise DriverError(f"driver {self.name!r} provides no local state parts")
+
+    def reset_episode(self) -> bool:
+        """Optional per-episode driver-side reset hook; returns whether anything was reset."""
+        return False
 
     def __enter__(self):
         self.open()

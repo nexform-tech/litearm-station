@@ -2,10 +2,10 @@
 
 Only ``fake`` (no hardware, tests/setup) is built in.  Vendor drivers are separate
 packages installed on demand that register an entry point in the
-``litearm_station.drivers`` group, e.g. ``litearm-driver-litearm`` (``litearm`` /
-``mujoco``) or ``litearm-driver-so101`` (``so101``).  Legacy ``station.yaml`` files
-without ``driver.plugin`` keep their old meaning (``driver.mode=fake`` -> ``fake``,
-``real``/``mujoco`` -> plugin ``litearm``).
+``litearm_station.drivers`` group, e.g. ``litearm-driver-litearm`` (``litearm``)
+or ``litearm-driver-so101`` (``so101``).  Legacy ``station.yaml`` files without
+``driver.plugin`` keep their old meaning (``driver.mode=fake`` -> ``fake``,
+otherwise plugin ``litearm``).
 
 An entry point's value is a factory callable ``factory(ctx: DriverContext) ->
 RobotDriver`` (a ``RobotDriver`` subclass is also accepted and instantiated with the
@@ -41,7 +41,6 @@ __all__ = [
 ]
 
 ENTRY_POINT_GROUP = "litearm_station.drivers"
-POLICY_ENTRY_POINT_GROUP = "litearm_station.policies"
 
 _FAKE_OPTION_KEYS = {
     "max_joint_speed",
@@ -108,7 +107,6 @@ def load_driver_plugin_factory(
         available = ", ".join(sorted(discover_driver_plugins(group)))
         hint = {
             "litearm": " (install the LiteArm driver plugin: pip install litearm-driver-litearm)",
-            "mujoco": " (install the LiteArm driver plugin: pip install litearm-driver-litearm)",
             "so101": " (install the SO-101 driver plugin: pip install litearm-driver-so101)",
         }.get(name, "")
         raise DriverPluginError(
@@ -148,24 +146,6 @@ def _class_factory(name: str, cls: type[RobotDriver]) -> Callable[[DriverContext
     return factory
 
 
-def load_policy_plugin_factory(name: str) -> Callable[[Any, str | None], Any]:
-    """Loads a policy backend factory from the ``litearm_station.policies`` group."""
-    for ep in driver_entry_points(POLICY_ENTRY_POINT_GROUP):
-        if getattr(ep, "name", None) != name:
-            continue
-        try:
-            loaded = ep.load()
-        except Exception as exc:  # noqa: BLE001
-            raise DriverPluginError(f"policy plugin {name!r} failed to load: {exc}") from exc
-        if not callable(loaded):
-            raise DriverPluginError(f"policy plugin {name!r} entry point is not callable")
-        return loaded
-    raise DriverPluginError(
-        f"no policy plugin {name!r} is installed (e.g. install litearm-driver-litearm for "
-        "policy.backend: local)"
-    )
-
-
 def _driver_options(cfg: Any, plugin: str) -> dict[str, Any]:
     config = dict(cfg.driver.config or {})
     if plugin == "fake":
@@ -182,7 +162,7 @@ def create_driver(cfg, *, read_only: bool = False, plugin: str | None = None) ->
     """Create the driver selected by ``cfg.driver.plugin`` or legacy ``mode``.
 
     ``plugin`` overrides the configured plugin name.  The only built-in plugin is
-    ``fake``; vendor plugins (``litearm``, ``mujoco``, ``so101``, ...) are resolved
+    ``fake``; vendor driver plugins (``litearm``, ``so101``, ...) are resolved
     from the ``litearm_station.drivers`` entry point group.
     """
     name = (plugin or "").strip() or resolve_driver_plugin(cfg.driver)

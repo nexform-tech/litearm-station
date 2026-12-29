@@ -20,12 +20,12 @@ SPEC8 = tuple(ActuatorSpec(f"joint{i + 1}", "joint", -1.0, 1.0, 1.0) for i in ra
     ActuatorSpec("gripper", "gripper", 0.0, 1.0, 1.0, "normalized"),
 )
 CONFIG7 = {
-    "state": {"arm_q": [0, 7], "arm_dq": [7, 14], "last_action": [14, 21]},
-    "action": {"bounce_action": [0, 7]},
+    "state": {"arm_q": [0, 7], "arm_dq": [7, 14], "aux_ref": [14, 21]},
+    "action": {"joint": [0, 7]},
     "video": {"top": "observation.images.top"},
 }
 CONFIG8 = {
-    "state": {"arm_q": [0, 7], "arm_dq": [7, 14], "gripper": [14, 15], "last_action": [15, 23]},
+    "state": {"arm_q": [0, 7], "arm_dq": [7, 14], "gripper": [14, 15], "aux_ref": [15, 23]},
     "action": {"right_arm": [0, 7], "right_grip": [7, 8]},
     "video": {"wrist": "observation.images.wrist"},
 }
@@ -84,12 +84,12 @@ class ContractSessionTest(unittest.TestCase):
         settings = Settings(api_key="lta_key", checkpoint="local/model", strict=True, retries=0)
         with mock.patch("litearm_station.policy_client._settings.ensure_dream_importable"), \
                 mock.patch.dict(sys.modules, {"dream": dream_ns}):
-            policy = ContractSession(settings, READY, None, **kwargs).open()
+            policy = ContractSession(settings, READY, **kwargs).open()
             return policy, state, dream_ns
 
     def test_width_mismatch_rejected_without_truncation(self) -> None:
         record = types.SimpleNamespace(
-            id="local/model", servable=True, embodiment="litearm-pingpong",
+            id="local/model", servable=True, embodiment="litearm",
             embodiment_config=CONFIG8,
         )
         reply = {"per_key": {"action.right_arm": [[0.0] * 7], "action.right_grip": [[0.2]]}}
@@ -99,7 +99,7 @@ class ContractSessionTest(unittest.TestCase):
 
     def test_eight_dim_contract_accepts_gripper_action(self) -> None:
         record = types.SimpleNamespace(
-            id="local/model", servable=True, embodiment="litearm-pingpong",
+            id="local/model", servable=True, embodiment="litearm",
             embodiment_config=CONFIG8,
         )
         reply = {"per_key": {"action.right_arm": [[0.1] * 7], "action.right_grip": [[0.2]]}}
@@ -110,21 +110,21 @@ class ContractSessionTest(unittest.TestCase):
         np.testing.assert_allclose(out[0], [0.1] * 7 + [0.2])
         self.assertEqual(state["opened"][0]["strict"], True)
         self.assertEqual(state["opened"][0]["embodiment"], CONFIG8)
-        self.assertEqual(policy.required_state_parts, ["arm_q", "arm_dq", "gripper", "last_action"])
+        self.assertEqual(policy.required_state_parts, ["arm_q", "arm_dq", "gripper", "aux_ref"])
 
     def test_model_embodiment_mismatch_rejected(self) -> None:
         record = types.SimpleNamespace(
             id="local/model", servable=True, embodiment="so101",
             embodiment_config=CONFIG7,
         )
-        reply = {"per_key": {"action.bounce_action": [[0.0] * 7]}}
+        reply = {"per_key": {"action.joint": [[0.0] * 7]}}
         with self.assertRaises(PolicyFatal) as ctx:
-            self._open(record, reply, expected_embodiment="litearm-pingpong")
+            self._open(record, reply, expected_embodiment="litearm")
         self.assertIn("embodiment", str(ctx.exception))
 
     def test_action_part_missing_rejected(self) -> None:
         record = types.SimpleNamespace(
-            id="local/model", servable=True, embodiment="litearm-pingpong",
+            id="local/model", servable=True, embodiment="litearm",
             embodiment_config=CONFIG8,
         )
         reply = {"per_key": {"action.right_arm": [[0.1] * 7]}}
@@ -139,12 +139,12 @@ class ContractSessionTest(unittest.TestCase):
         cfg.policy.video_max_age_s = 0.3
         manager = CameraManager(cfg, background=False)
         record = types.SimpleNamespace(
-            id="local/model", servable=True, embodiment="litearm-pingpong",
+            id="local/model", servable=True, embodiment="litearm",
             embodiment_config=CONFIG7,
         )
-        reply = {"per_key": {"action.bounce_action": [[0.0] * 7]}}
+        reply = {"per_key": {"action.joint": [[0.0] * 7]}}
         policy, state, _ = self._open(
-            record, reply, expected_embodiment="litearm-pingpong",
+            record, reply, expected_embodiment="litearm",
             camera_manager=manager,
         )
         policy(np.zeros(21))
@@ -159,12 +159,12 @@ class ContractSessionTest(unittest.TestCase):
         cfg = StationConfig()
         manager = CameraManager(cfg, background=False)
         record = types.SimpleNamespace(
-            id="local/model", servable=True, embodiment="litearm-pingpong",
+            id="local/model", servable=True, embodiment="litearm",
             embodiment_config=CONFIG7,
         )
-        reply = {"per_key": {"action.bounce_action": [[0.0] * 7]}}
+        reply = {"per_key": {"action.joint": [[0.0] * 7]}}
         policy, state, _ = self._open(
-            record, reply, expected_embodiment="litearm-pingpong", camera_manager=manager
+            record, reply, expected_embodiment="litearm", camera_manager=manager
         )
         policy(np.zeros(21))
         frames, _obs, _ts = state["observations"][0]

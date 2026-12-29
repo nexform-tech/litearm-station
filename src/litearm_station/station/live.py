@@ -155,10 +155,7 @@ class LiveViewBridge:
             else:
                 from ..cameras import create_camera
 
-                if (cam_cfg.type or "") == "mujoco":
-                    cameras[name] = create_camera(name, cam_cfg, driver=self.driver)
-                else:
-                    cameras[name] = create_camera(name, cam_cfg)
+                cameras[name] = create_camera(name, cam_cfg, driver=self.driver)
         return cameras
 
     def _log(self, level: str, message: str) -> None:

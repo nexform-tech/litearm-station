@@ -31,7 +31,6 @@ from litearm_station.drivers import (
     create_driver,
     discover_driver_plugins,
 )
-from litearm_driver_litearm import LitearmArmDriver
 from litearm_station.embodiment import (
     EmbodimentDescription,
     GripperSpec,
@@ -39,7 +38,7 @@ from litearm_station.embodiment import (
     UnknownEmbodimentError,
     builtin_embodiments,
     get_embodiment,
-    litearm_pingpong_embodiment,
+    litearm_embodiment,
     register_embodiment,
     resolve_embodiment,
     unregister_embodiment,
@@ -101,7 +100,7 @@ def _cfg(**driver_kwargs) -> StationConfig:
     cfg = StationConfig()
     cfg.robot.id = "dev_1"
     cfg.robot.serial = "LA4-A-001"
-    cfg.robot.embodiment = "litearm-pingpong"
+    cfg.robot.embodiment = "litearm"
     cfg.arms["follower_l"] = ArmConfig(port="/dev/ttyACM0", home=[0.1, -0.2, 0.3, 0.0, 0.2, -0.1, 0.0])
     for key, value in driver_kwargs.items():
         setattr(cfg.driver, key, value)
@@ -110,8 +109,8 @@ def _cfg(**driver_kwargs) -> StationConfig:
 
 class EmbodimentTest(unittest.TestCase):
     def test_litearm_description_contains_joints_limits_gripper_and_camera_roles(self) -> None:
-        desc = get_embodiment("litearm-pingpong")
-        self.assertEqual(desc.id, "litearm-pingpong")
+        desc = get_embodiment("litearm")
+        self.assertEqual(desc.id, "litearm")
         self.assertEqual(desc.joint_count, 7)
         self.assertEqual(desc.arm_count, 1)
         self.assertFalse(desc.dual_arm)
@@ -130,7 +129,7 @@ class EmbodimentTest(unittest.TestCase):
 
     def test_runtime_home_and_velocity_override(self) -> None:
         home = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
-        desc = resolve_embodiment("litearm-pingpong", home=home, max_velocity=0.5)
+        desc = resolve_embodiment("litearm", home=home, max_velocity=0.5)
         self.assertEqual(desc.home, tuple(home))
         self.assertTrue(all(j.velocity == 0.5 for j in desc.joints))
         # generic fallback for unknown custom embodiments
@@ -140,10 +139,10 @@ class EmbodimentTest(unittest.TestCase):
         self.assertEqual(generic.home, (1.0, 2.0, 3.0, 4.0))
 
     def test_description_is_json_serializable_capability_snapshot(self) -> None:
-        caps = litearm_pingpong_embodiment().to_capabilities()
+        caps = litearm_embodiment().to_capabilities()
         encoded = json.dumps(caps)
         decoded = json.loads(encoded)
-        self.assertEqual(decoded["id"], "litearm-pingpong")
+        self.assertEqual(decoded["id"], "litearm")
         self.assertEqual(decoded["joint_count"], 7)
         self.assertEqual(decoded["joint_limits"]["lower"][0], -2.827)
         self.assertEqual(decoded["grippers"][0]["unit"], "m")
@@ -185,12 +184,12 @@ class EmbodimentTest(unittest.TestCase):
 
 class DriverInterfaceTest(unittest.TestCase):
     def test_fake_driver_is_robot_driver_and_describes_itself(self) -> None:
-        driver = FakeArmDriver(max_joint_speed=0.5, read_only=True, embodiment="litearm-pingpong")
+        driver = FakeArmDriver(max_joint_speed=0.5, read_only=True, embodiment="litearm")
         self.assertIsInstance(driver, RobotDriver)
         self.assertIsInstance(driver, ArmDriver)
         desc = driver.describe()
         self.assertEqual(desc.joint_count, 7)
-        self.assertEqual(desc.id, "litearm-pingpong")
+        self.assertEqual(desc.id, "litearm")
         self.assertTrue(all(j.velocity == 0.5 for j in desc.joints))
         caps = driver.capabilities()
         self.assertEqual(caps["driver"], "fake")
@@ -237,41 +236,23 @@ class DriverInterfaceTest(unittest.TestCase):
         self.assertEqual(desc.joint_count, 7)
         self.assertEqual(legacy.capabilities()["driver"], "legacy")
 
-    def test_litearm_driver_describe_uses_embodiment_and_home(self) -> None:
-        with tempfile.TemporaryDirectory() as raw:
-            project = Path(raw) / "fake-project"
-            (project / "real").mkdir(parents=True)
-            (project / "real" / "litearm_driver.py").touch()
-            home = [0.1] * 7
-            driver = LitearmArmDriver(
-                mode="mujoco",
-                home=home,
-                max_joint_speed=0.75,
-                project_dir=project,
-                embodiment="litearm-pingpong",
-            )
-            desc = driver.describe()
-            self.assertEqual(desc.id, "litearm-pingpong")
-            self.assertEqual(desc.joint_count, 7)
-            self.assertEqual(desc.home, tuple(home))
-            self.assertEqual(desc.joints[0].velocity, 0.75)
 
 
 class DriverConfigTest(unittest.TestCase):
     def test_legacy_driver_section_still_parses(self) -> None:
         data = {
             "version": 1,
-            "driver": {"backend": "litearm", "mode": "mujoco", "project_dir": "/tmp/p", "realtime": True},
+            "driver": {"backend": "litearm", "mode": "real", "realtime": True},
         }
         cfg = config_from_dict(data)
         self.assertEqual(cfg.driver.plugin, "")
         self.assertEqual(cfg.driver.config, {})
-        self.assertEqual(cfg.driver.mode, "mujoco")
+        self.assertEqual(cfg.driver.mode, "real")
         self.assertTrue(cfg.driver.realtime)
         self.assertEqual(resolve_driver_plugin(cfg.driver), "litearm")
         caps = capabilities(cfg)
         self.assertEqual(caps["driver"], "litearm")
-        self.assertEqual(caps["driver_mode"], "mujoco")
+        self.assertEqual(caps["driver_mode"], "real")
         self.assertEqual(caps["driver_plugin"], "litearm")
 
     def test_legacy_fake_mode_resolves_to_fake_plugin(self) -> None:
@@ -300,17 +281,6 @@ class DriverConfigTest(unittest.TestCase):
         with self.assertRaises(ConfigError):
             config_from_dict(bad_config)
 
-        bad_legacy_mode = config_to_dict(StationConfig())
-        bad_legacy_mode["driver"]["mode"] = "bogus"
-        with self.assertRaises(ConfigError):
-            config_from_dict(bad_legacy_mode)
-
-        bad_plugin_mode = config_to_dict(StationConfig())
-        bad_plugin_mode["driver"]["plugin"] = "litearm"
-        bad_plugin_mode["driver"]["config"] = {"mode": "bogus"}
-        with self.assertRaises(ConfigError):
-            config_from_dict(bad_plugin_mode)
-
         bad_plugin_type = config_to_dict(StationConfig())
         bad_plugin_type["driver"]["plugin"] = 123
         with self.assertRaises(ConfigError):
@@ -321,8 +291,6 @@ class DriverConfigTest(unittest.TestCase):
         cfg = build_setup_config(existing, driver_mode="fake")
         self.assertEqual(cfg.driver.plugin, "")
         self.assertEqual(cfg.driver.mode, "fake")
-        cfg2 = build_setup_config(existing, project_dir="/tmp/x")
-        self.assertEqual(cfg2.driver.plugin, "vendor-arm")
 
 
 class BuiltinDriverFactoryTest(unittest.TestCase):
@@ -349,30 +317,6 @@ class BuiltinDriverFactoryTest(unittest.TestCase):
             create_driver(cfg)
         self.assertIn("typo_option", str(ctx.exception))
 
-    def test_mujoco_plugin_alias_selects_litearm_mujoco(self) -> None:
-        with tempfile.TemporaryDirectory() as raw:
-            project = Path(raw) / "fake-project"
-            (project / "real").mkdir(parents=True)
-            (project / "real" / "litearm_driver.py").touch()
-            cfg = _cfg(
-                plugin="mujoco",
-                config={"project_dir": str(project), "realtime": True},
-            )
-            driver = create_driver(cfg, read_only=True)
-            self.assertIsInstance(driver, LitearmArmDriver)
-            self.assertEqual(driver.mode, "mujoco")
-            self.assertTrue(driver.realtime)
-            self.assertTrue(driver.read_only)
-            self.assertEqual(driver.describe().id, "litearm-pingpong")
-
-    def test_litearm_plugin_config_mode_overrides_legacy_mode(self) -> None:
-        with tempfile.TemporaryDirectory() as raw:
-            project = Path(raw) / "fake-project"
-            (project / "real").mkdir(parents=True)
-            (project / "real" / "litearm_driver.py").touch()
-            cfg = _cfg(plugin="litearm", mode="mujoco", config={"mode": "real", "project_dir": str(project)})
-            driver = create_driver(cfg)
-            self.assertEqual(driver.mode, "real")
 
 
 class PluginLoadingTest(unittest.TestCase):

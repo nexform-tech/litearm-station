@@ -1,3 +1,0 @@
-[litearm_station.action_adapters]
-litearm-adapter-pingpong = litearm_adapter_pingpong:create
-pingpong = litearm_adapter_pingpong:create

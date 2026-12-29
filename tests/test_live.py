@@ -16,7 +16,6 @@ from litearm_station.config import (
     CameraConfig,
     ConfigError,
     Credentials,
-    ObservationConfig,
     StationConfig,
     capabilities,
     config_from_dict,
@@ -182,7 +181,7 @@ class BridgeTest(unittest.TestCase):
             self.assertIs(call["obs"]["video.top"], camera.frame)
             self.assertEqual(call["status"], "running")
             self.assertEqual(call["prompt"], "bounce")
-            self.assertEqual(call["model"], (cfg.policy.checkpoint, None))
+            self.assertEqual(call["model"], (cfg.policy.checkpoint or None, None))
             self.assertEqual(call["arms"], {"follower_l": ([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 0.0)})
             stats = bridge.stats()
             self.assertTrue(stats["connected"])
@@ -438,7 +437,7 @@ class BridgeTest(unittest.TestCase):
             self.assertTrue(self._wait(lambda: len(client.callbacks) == 1))
             self.assertEqual(bridge._on_event(SimpleNamespace(value="start")), {"state": "running"})
             self.assertEqual(client.get_model_calls, 0)
-            self.assertEqual(bridge.model_state(), (cfg.policy.checkpoint, None))
+            self.assertEqual(bridge.model_state(), (cfg.policy.checkpoint or None, None))
         finally:
             bridge.close()
 
@@ -457,7 +456,7 @@ class BridgeTest(unittest.TestCase):
             bridge.set_running_model("public/switched", "cartesian")
         # Empty checkpoint falls back to the configured model, action space resets.
         bridge.set_running_model("", None)
-        self.assertEqual(bridge.model_state(), (cfg.policy.checkpoint, None))
+        self.assertEqual(bridge.model_state(), (cfg.policy.checkpoint or None, None))
 
     def test_missing_robot_id_raises(self) -> None:
         cfg = self._cfg()
@@ -478,7 +477,7 @@ class LiveConfigTest(unittest.TestCase):
     def test_live_and_camera_fields_round_trip(self) -> None:
         cfg = StationConfig()
         cfg.cameras["top"] = CameraConfig(
-            type="mujoco", role="top", width=640, height=360,
+            type="camera-plugin", role="top", width=640, height=360,
             lookat=[0.44, 0.0, 0.36], distance=1.0, azimuth=180.0, elevation=-30.0,
         )
         cfg.live.enabled = True
@@ -487,22 +486,15 @@ class LiveConfigTest(unittest.TestCase):
         cfg.live.relay_url = "http://127.0.0.1:8080"
         cfg.live.prompt = "bounce"
         cfg.driver.realtime = True
-        cfg.station.ball_drop_height_m = 0.3
-        cfg.station.ball_drop_velocity = [0.0, 0.0, -0.5]
         data = config_to_dict(cfg)
         loaded = config_from_dict(data)
         self.assertEqual(loaded.live.cameras, ["top"])
         self.assertEqual(loaded.live.fps, 15)
         self.assertEqual(loaded.cameras["top"].azimuth, 180.0)
         self.assertTrue(loaded.driver.realtime)
-        self.assertEqual(loaded.station.ball_drop_velocity, [0.0, 0.0, -0.5])
+        self.assertEqual(loaded.cameras["top"].type, "camera-plugin")
 
     def test_validation_rejects_bad_live_and_camera_config(self) -> None:
-        cfg = StationConfig()
-        cfg.cameras["top"] = CameraConfig(type="mujoco")
-        with self.assertRaises(ConfigError):
-            config_from_dict(config_to_dict(cfg))
-
         cfg = StationConfig()
         cfg.live.fps = 0
         with self.assertRaises(ConfigError):
@@ -510,11 +502,6 @@ class LiveConfigTest(unittest.TestCase):
 
         cfg = StationConfig()
         cfg.live.cameras = ["missing"]
-        with self.assertRaises(ConfigError):
-            config_from_dict(config_to_dict(cfg))
-
-        cfg = StationConfig()
-        cfg.cameras["top"] = CameraConfig(type="bogus")
         with self.assertRaises(ConfigError):
             config_from_dict(config_to_dict(cfg))
 
@@ -604,57 +591,26 @@ class ServiceLiveAndBallTest(unittest.TestCase):
         cfg.station.heartbeat_interval_s = 0.05
         cfg.station.lease_ttl_s = 0.2
         cfg.station.heartbeat_timeout_s = 0.3
-        cfg.station.bounce_span = [0.10, 0.20, 0.16, 0.15, 0.10, 0.10, 0.16]
-        cfg.station.ready_center = [0.44, 0.0, 0.36]
         cfg.cameras["top"] = CameraConfig(device="", role="top", type="fake")
         return cfg
 
-    def test_start_and_reset_toss_ball_and_live_updates(self) -> None:
-        import litearm_station.observations as obs_mod
-
+    def test_start_and_reset_driver_state_and_live_updates(self) -> None:
         cfg = self._cfg()
-        cfg.observations["ball"] = ObservationConfig(plugin="fake-ball")
         creds = Credentials(api_key="lta_key", api_url="http://localhost:3000")
-        driver = FakeArmDriver(max_joint_speed=0.5)
-        tossed: list[bool] = []
+        reset_calls: list[bool] = []
 
-        class _Provider:
-            name = "fake-ball"
+        class _Driver(FakeArmDriver):
+            def local_state_parts(self):
+                return {"aux_pos": 3, "aux_vel": 3}
 
-            def open(self, ctx):
-                self.ctx = ctx
-
-            def close(self):
-                pass
-
-            def provides(self):
-                return {"ball_pos": 3, "ball_vel": 3}
-
-            def read(self, parts, *, now):
-                from litearm_station.observations import ObservationSample
-
-                out = {}
-                if "ball_pos" in parts:
-                    out["ball_pos"] = ObservationSample(
-                        np.array([0.44, 0.0, 0.50]), timestamp=now, age_s=0.0
-                    )
-                if "ball_vel" in parts:
-                    out["ball_vel"] = ObservationSample(np.zeros(3), timestamp=now, age_s=0.0)
-                return out
+            def read_local_state_parts(self, parts=None):
+                return {"aux_pos": np.array([0.44, 0.0, 0.50]), "aux_vel": np.zeros(3)}
 
             def reset_episode(self):
-                tossed.append(True)
+                reset_calls.append(True)
                 return True
 
-        provider = _Provider()
-
-        class _EntryPoint:
-            name = "fake-ball"
-            value = "tests:fake-ball"
-
-            def load(self):
-                return lambda ctx: provider
-
+        driver = _Driver(max_joint_speed=0.5)
         created: list[FakeBridge] = []
 
         def factory(service):
@@ -662,27 +618,24 @@ class ServiceLiveAndBallTest(unittest.TestCase):
             created.append(bridge)
             return bridge
 
-        from unittest import mock
-
-        with mock.patch.object(obs_mod, "observation_entry_points", return_value=[_EntryPoint()]):
-            service = StationService(
-                cfg, creds, client=FakePlatformClient(), driver=driver,
-                policy_factory=lambda: (lambda obs: np.zeros(7)),
-                live_enabled=True, live_bridge_factory=factory,
-            )
-            service.start()
+        service = StationService(
+            cfg, creds, client=FakePlatformClient(), driver=driver,
+            policy_factory=lambda: (lambda obs: np.zeros(7)),
+            live_enabled=True, live_bridge_factory=factory,
+        )
+        service.start()
         try:
             self.assertEqual(len(created), 1)
             self.assertIs(service.live, created[0])
             self.assertTrue(service.command("start")["ok"])
             time.sleep(0.15)
-            self.assertIn("fake-ball", service._pipeline.provider_names)
-            self.assertEqual(len(tossed), 1)
+            self.assertIn("aux_pos", service._state.available_parts())
+            self.assertEqual(len(reset_calls), 1)
             self.assertTrue(created[0].updates)
             self.assertEqual(created[0].updates[-1]["status"], "running")
             self.assertTrue(service.snapshot()["live"]["enabled"])
             self.assertTrue(service.command("reset")["ok"])
-            self.assertEqual(len(tossed), 2)
+            self.assertEqual(len(reset_calls), 2)
         finally:
             service.shutdown()
         self.assertTrue(created[0].closed)

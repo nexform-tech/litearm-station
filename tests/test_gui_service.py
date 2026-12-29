@@ -83,8 +83,6 @@ def make_cfg() -> StationConfig:
     cfg.station.heartbeat_interval_s = 0.05
     cfg.station.lease_ttl_s = 0.2
     cfg.station.heartbeat_timeout_s = 0.3
-    cfg.station.bounce_span = [0.10, 0.20, 0.16, 0.15, 0.10, 0.10, 0.16]
-    cfg.station.ready_center = [0.44, 0.0, 0.36]
     cfg.cameras["overhead"] = CameraConfig(device="", role="overhead")
     return cfg
 

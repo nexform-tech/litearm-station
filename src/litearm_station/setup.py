@@ -58,7 +58,6 @@ def build_setup_config(
     embodiment: str | None = None,
     checkpoint: str | None = None,
     driver_mode: str | None = None,
-    project_dir: str | None = None,
     cameras: dict[str, CameraConfig] | None = None,
     api_url: str = "",
     gateway_url: str = "",
@@ -88,7 +87,6 @@ def build_setup_config(
             existing.driver,
             plugin="" if driver_mode else existing.driver.plugin,
             mode=driver_mode or existing.driver.mode,
-            project_dir=project_dir if project_dir is not None else existing.driver.project_dir,
         ),
     )
     if not cfg.robot.name:
@@ -142,7 +140,6 @@ def run_setup(
     embodiment: str | None = None,
     checkpoint: str | None = None,
     driver_mode: str | None = None,
-    project_dir: str | None = None,
     camera_specs: list[str] | None = None,
     dry_run: bool = False,
     dry_run_s: float = 0.5,
@@ -175,7 +172,6 @@ def run_setup(
         embodiment=embodiment,
         checkpoint=checkpoint,
         driver_mode=driver_mode,
-        project_dir=project_dir,
         cameras=camera_map,
         api_url=api_url,
         gateway_url=gateway_url,

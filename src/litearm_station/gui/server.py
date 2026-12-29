@@ -26,7 +26,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .. import __version__
-from ..config import VALID_DRIVER_MODES, VALID_POLICY_BACKENDS, VALID_SAFE_STOP, ConfigError
+from ..config import VALID_POLICY_BACKENDS, VALID_SAFE_STOP, ConfigError
 from ..platform_client import PlatformApiError, PlatformUnavailable
 from ..station.errors import RunnerError
 from .service import CONTROL_ACTIONS, StationService
@@ -94,12 +94,51 @@ def pick_free_http_port(host: str = "127.0.0.1", start: int = DEFAULT_HTTP_PORT,
 
 def _bundled_ui_dir() -> Optional[Path]:
     base = getattr(sys, "_MEIPASS", None)
-    if not base:
-        return None
-    for candidate in (Path(base) / "ui" / "dist", Path(base) / "dist"):
-        if (candidate / "index.html").is_file():
-            return candidate
+    if base:
+        for candidate in (Path(base) / "ui" / "dist", Path(base) / "dist"):
+            if (candidate / "index.html").is_file():
+                return candidate
+    try:
+        from importlib.resources import files
+
+        resource = files("litearm_station").joinpath("ui_dist.zip")
+        if resource.is_file():
+            return _extract_bundled_ui(resource.read_bytes())
+    except Exception:  # noqa: BLE001 - package data may be absent in a source checkout
+        pass
     return None
+
+
+def _extract_bundled_ui(data: bytes) -> Optional[Path]:
+    """Extracts the wheel-bundled UI archive into a per-version cache directory."""
+    import hashlib
+    import io
+    import tempfile
+    import zipfile
+
+    digest = hashlib.sha256(data).hexdigest()[:12]
+    target = Path.home() / ".litearm" / "ui" / digest
+    if (target / "index.html").is_file():
+        return target
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        for name in archive.namelist():
+            if name.startswith("/") or ".." in Path(name).parts:
+                raise ValueError(f"unsafe UI archive member: {name!r}")
+        tmp = Path(tempfile.mkdtemp(prefix="ui-", dir=str(target.parent)))
+        try:
+            archive.extractall(tmp)
+            try:
+                tmp.replace(target)
+            except OSError:
+                if not (target / "index.html").is_file():
+                    raise
+        finally:
+            if tmp.exists():
+                import shutil
+
+                shutil.rmtree(tmp, ignore_errors=True)
+    return target if (target / "index.html").is_file() else None
 
 
 def resolve_ui_dir(ui_dir: str | Path | None = None, *, repo_dist: Path | None = None) -> Optional[Path]:
@@ -167,7 +206,6 @@ class RegisterBody(BaseModel):
     port: str = ""
     embodiment: str = ""
     checkpoint: str = ""
-    project_dir: str = ""
     cameras: Any = None
     dry_run: bool = False
     dry_run_s: float = 0.5
@@ -235,7 +273,6 @@ def create_app(
     def meta() -> dict[str, Any]:
         return {
             "version": version,
-            "driver_modes": list(VALID_DRIVER_MODES),
             "policy_backends": list(VALID_POLICY_BACKENDS),
             "safe_stop_modes": list(VALID_SAFE_STOP),
             "control_actions": list(CONTROL_ACTIONS),

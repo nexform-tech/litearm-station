@@ -34,3 +34,6 @@ litearm-station-daemon = "litearm_station.gui.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+litearm_station = ["ui_dist.zip"]

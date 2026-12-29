@@ -9,7 +9,6 @@ from litearm_station.platform_client import PlatformApiError, PlatformUnavailabl
 from litearm_station.policy_client import PolicyFatal, PolicyUnavailable
 from litearm_station.station.controller import ControlConfig, StationController, StationState
 from litearm_station.station.link import LinkConfig, PlatformLink
-from litearm_station.station.safety import EmaJointTargets, build_joint_limits
 
 
 READY = np.array([0.1, -0.2, 0.3, 0.0, 0.2, -0.1, 0.0])
@@ -77,15 +76,6 @@ class ControllerTest(unittest.TestCase):
         clock = clock or FakeClock()
         ctrl = StationController(driver, READY, cfg, policy=policy, clock=clock, dry_run=dry_run)
         return driver, ctrl, clock
-
-    def test_ema_and_limits(self) -> None:
-        ema = EmaJointTargets(build_joint_limits(READY, SPAN), 0.3)
-        ema.reset(READY)
-        out = ema(np.ones(7))
-        self.assertTrue(np.all(out <= READY + SPAN + 1e-9))
-        self.assertTrue(np.all(out >= READY - SPAN - 1e-9))
-        with self.assertRaises(Exception):
-            ema(np.full(7, np.nan))
 
     def test_tick_clamps_slew_and_policy_called(self) -> None:
         policy = ZeroPolicy()

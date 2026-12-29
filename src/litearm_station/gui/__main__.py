@@ -34,7 +34,7 @@ from .server import (
     pick_free_http_port,
     resolve_ui_dir,
 )
-from .service import StationService, default_gui_policy_factory, resolve_ready_center
+from .service import StationService, default_gui_policy_factory
 from .window import APP_NAME, WindowUnavailable, make_save_dialog, run_window
 
 STARTUP_TIMEOUT_S = 15.0
@@ -132,12 +132,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             if controller is not None
             else np.asarray(arm.home, dtype=float)
         )
-        arm_cfg = getattr(svc.driver, "_arm_cfg", None)
         return default_gui_policy_factory(
             cfg,
             creds,
             ready,
-            resolve_ready_center(cfg, arm_cfg),
             selection,
             actuation_spec=getattr(svc, "_actuation", None),
             action_width=(controller.action_dim if controller is not None else None),

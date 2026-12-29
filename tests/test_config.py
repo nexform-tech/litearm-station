@@ -55,13 +55,11 @@ class ConfigTest(unittest.TestCase):
             cfg.robot.id = "dev_abc"
             cfg.arms["follower_l"] = ArmConfig(port="/dev/ttyACM0", home=[0.0] * 7)
             cfg.cameras["overhead"] = CameraConfig(device="/dev/video0", role="overhead")
-            cfg.station.bounce_span = [0.1, 0.2, 0.16, 0.15, 0.1, 0.1, 0.16]
             save_station_config(cfg, path)
             loaded = load_station_config(path)
             self.assertEqual(loaded.robot.id, "dev_abc")
             self.assertEqual(loaded.arms["follower_l"].port, "/dev/ttyACM0")
             self.assertEqual(loaded.cameras["overhead"].role, "overhead")
-            self.assertEqual(loaded.station.bounce_span, [0.1, 0.2, 0.16, 0.15, 0.1, 0.1, 0.16])
             self.assertEqual(config_to_dict(loaded)["version"], 1)
 
     def test_validation_rejects_unsafe_values(self) -> None:
@@ -97,7 +95,7 @@ class ConfigTest(unittest.TestCase):
         cfg.cameras["overhead"] = CameraConfig(device="/dev/video0", role="overhead")
         cfg.cameras["wrist_l"] = CameraConfig(device="/dev/video2", role="wrist_l")
         caps = capabilities(cfg)
-        self.assertEqual(caps["embodiment"], "litearm-pingpong")
+        self.assertEqual(caps["embodiment"], "litearm")
         self.assertEqual(caps["cameras"], ["overhead", "wrist_l"])
         self.assertEqual(caps["driver"], "litearm")
         self.assertEqual(caps["station_version"], "0.1.0")

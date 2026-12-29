@@ -3,8 +3,8 @@
 ``ContractResolver`` turns a model's DreamLabs ``embodiment_config`` into an
 :class:`ObservationPlan` (state parts + video roles) and an :class:`ActionPlan`
 (action parts + width), then checks them against the station's actual
-actuators, observation pipeline, cameras and action adapters.  Any incompatibility
-is reported before the control loop is allowed to drive motors.
+actuators, state sources, cameras and action width.  Any incompatibility is
+reported before the control loop is allowed to drive motors.
 """
 
 from __future__ import annotations
@@ -14,15 +14,8 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from .actions import (
-    ActionAdapter,
-    ActionAdapterError,
-    ActionAdapterRegistry,
-    default_action_adapter_registry,
-    resolve_action_adapter,
-)
-from .observations import ObservationPipeline
 from .station.safety import SafetyError
+from .station.state import StateResolver, core_part_widths
 from .station.tasks import parse_action_spans, parse_state_spans, validate_state_spans
 
 
@@ -65,8 +58,6 @@ class PreflightResult:
     missing_video_roles: list[str] = field(default_factory=list)
     observation_plan: ObservationPlan | None = None
     action_plan: ActionPlan | None = None
-    action_adapter: str = ""
-    adapter: ActionAdapter | None = None
 
     @property
     def video_warnings(self) -> list[str]:
@@ -78,8 +69,7 @@ def compatible_embodiment(a: str | None, b: str | None) -> bool:
     right = (b or "").strip()
     if not left or not right or left == right:
         return True
-    aliases = {"litearm": "litearm-pingpong", "litearm-pingpong": "litearm", "so101-sim": "so101"}
-    return aliases.get(left) == right or aliases.get(right) == left
+    return False
 
 
 def ready_vector(
@@ -134,11 +124,10 @@ class ContractResolver:
         self,
         cfg: Any,
         driver: Any,
-        pipeline: ObservationPipeline | None = None,
+        state_resolver: StateResolver | None = None,
         cameras: Any = None,
         *,
         actuation_spec: Sequence[Any] | None = None,
-        adapter_registry: ActionAdapterRegistry | None = None,
         ready: Sequence[float] | np.ndarray | None = None,
     ) -> None:
         self.cfg = cfg
@@ -146,9 +135,8 @@ class ContractResolver:
         if actuation_spec is None and driver is not None and hasattr(driver, "actuation_spec"):
             actuation_spec = driver.actuation_spec()
         self.actuation = tuple(actuation_spec or ())
-        self.pipeline = pipeline
+        self.state_resolver = state_resolver or StateResolver(driver, actuation=self.actuation)
         self.cameras = cameras
-        self.adapter_registry = adapter_registry
         self.ready = ready
         self.warnings: list[str] = []
 
@@ -220,7 +208,6 @@ class ContractResolver:
         embodiment_config: Mapping[str, Any] | None = None,
         model: Any = None,
         action_space: str | None = None,
-        adapter_name: str | None = None,
         action_hz: float | None = None,
         require_video: bool = False,
     ) -> PreflightResult:
@@ -228,6 +215,7 @@ class ContractResolver:
         warnings: list[str] = []
         missing_parts: list[str] = []
         missing_video: list[str] = []
+        _ = action_space
 
         if isinstance(policy, Mapping) and embodiment_config is None:
             embodiment_config = policy
@@ -259,7 +247,7 @@ class ContractResolver:
         except ValueError as exc:
             errors.append(str(exc))
 
-        # Actuator width match.
+        # Action width match (client consumes actuator targets directly).
         if action_plan is not None and self.actuation:
             if action_plan.action_width != len(self.actuation):
                 errors.append(
@@ -267,34 +255,26 @@ class ContractResolver:
                     f"count {len(self.actuation)}"
                 )
 
-        # Observation parts availability.
-        if obs_plan is not None and self.pipeline is not None:
-            available = self.pipeline.available_parts()
-            provider_parts = self.pipeline.observation_parts()
+        # State parts availability.
+        if obs_plan is not None:
+            available = self.state_resolver.available_parts()
             for name, width in obs_plan.required_parts.items():
                 if name not in available:
-                    if hasattr(self.pipeline, "can_resolve_core") and self.pipeline.can_resolve_core(name, int(width)):
+                    if self.state_resolver.can_resolve_core(name, int(width)):
                         continue
                     missing_parts.append(name)
                     continue
-                known = provider_parts.get(name)
+                known = available.get(name)
                 if known is not None and int(known) != int(width):
                     errors.append(
-                        f"state part {name!r} width {width} does not match provider width {known}"
+                        f"state part {name!r} width {width} does not match available width {known}"
                     )
             if missing_parts:
-                installed = ", ".join(sorted(self.pipeline.provider_names)) or "none"
+                driver_name = getattr(self.driver, "name", type(self.driver).__name__)
                 errors.append(
-                    f"missing observation state part(s) {missing_parts} (installed providers: {installed})"
+                    f"missing state part(s) {missing_parts} for driver {driver_name!r}; "
+                    "install/enable the hardware driver plugin that provides them"
                 )
-        elif obs_plan is not None and self.pipeline is None:
-            # Without a pipeline only core parts are resolvable.
-            from .observations import core_part_widths
-
-            supported = core_part_widths(self.actuation, action_width=action_plan.action_width if action_plan else None)
-            missing_parts = sorted(set(obs_plan.required_parts) - set(supported))
-            if missing_parts:
-                errors.append(f"missing observation state part(s) {missing_parts}")
 
         # Video roles.
         if obs_plan is not None and obs_plan.video_roles:
@@ -321,31 +301,7 @@ class ContractResolver:
                     missing_video.append(role)
                     warnings.append(f"video_missing:{role}")
                     if role in required_roles:
-                        errors.append(
-                            f"required video role {role!r} has no configured camera"
-                        )
-
-        # Action adapter selection/configuration.
-        adapter: ActionAdapter | None = None
-        adapter_label = ""
-        if action_plan is not None and self.actuation:
-            registry = self.adapter_registry or default_action_adapter_registry()
-            space = action_space or "joint"
-            try:
-                adapter = resolve_action_adapter(
-                    cfg=self.cfg,
-                    contract=config,
-                    embodiment=embodiment or getattr(self.driver, "embodiment_id", "robot"),
-                    action_space=space,
-                    actuation=self.actuation,
-                    model=policy if policy is not None else model,
-                    registry=registry,
-                    ready=self.ready,
-                    adapter_name=adapter_name,
-                )
-                adapter_label = str(getattr(adapter, "name", type(adapter).__name__))
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"no compatible action adapter: {exc}")
+                        errors.append(f"required video role {role!r} has no configured camera")
 
         self.warnings.extend(warnings)
         return PreflightResult(
@@ -356,8 +312,6 @@ class ContractResolver:
             missing_video_roles=missing_video,
             observation_plan=obs_plan,
             action_plan=action_plan,
-            action_adapter=adapter_label,
-            adapter=adapter,
         )
 
     def resolve(self, embodiment_config: Mapping[str, Any] | Any = None, **kwargs: Any) -> PreflightResult:
@@ -377,17 +331,18 @@ class ContractResolver:
     def report(self, policy: Any = None, **kwargs: Any) -> dict[str, Any]:
         """JSON-serializable preflight report used by ``litearm doctor``."""
         res = self.preflight(policy, **kwargs)
+        available = sorted(self.state_resolver.available_parts())
+        _ = core_part_widths  # keep import available for callers
         return {
             "ok": res.ok,
             "errors": list(res.errors),
             "warnings": list(res.warnings),
             "missing_parts": list(res.missing_parts),
             "missing_video_roles": list(res.missing_video_roles),
-            "action_adapter": res.action_adapter,
             "actuators": [getattr(a, "name", str(a)) for a in self.actuation],
             "observation_parts": res.observation_plan.required_parts if res.observation_plan else {},
             "video_roles": list(res.observation_plan.video_roles) if res.observation_plan else [],
-            "available_providers": self.pipeline.provider_names if self.pipeline is not None else [],
+            "available_state_parts": available,
         }
 
 

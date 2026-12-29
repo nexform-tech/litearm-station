@@ -20,8 +20,7 @@ from typing import Any, Callable, Mapping
 
 import numpy as np
 
-from ..actions import ActionAdapterError, default_action_adapter_registry
-from ..cameras import CameraManager
+from ..cameras import CameraManager, available_camera_types
 from ..config import (
     ConfigError,
     Credentials,
@@ -35,14 +34,13 @@ from ..config import (
     save_station_config,
     validate_station_config,
 )
-from ..config import migration_warnings
 from ..contract import ContractResolver, PreflightResult, ready_vector
 from ..discovery import discover_cameras, discover_serial_ports
-from ..drivers import create_driver, load_policy_plugin_factory
-from ..observations import build_observation_pipeline
+from ..drivers import create_driver
 from ..platform_client import PlatformApiError, PlatformClient, PlatformUnavailable
 from ..policy_client import PolicyStats
 from ..station.controller import ControlConfig, StationController, StationState
+from ..station.state import StateResolver
 from ..station.errors import RunnerError
 from ..station.link import LinkConfig, PlatformLink
 from ..station.tasks import legacy_embodiment_config, make_task
@@ -65,25 +63,8 @@ CHECKPOINT_MAX_CHARS = 128
 # -- shared helpers (also re-exported by station.runner) --------------------------
 
 
-def resolve_ready_center(cfg: StationConfig, arm_cfg: Any = None) -> np.ndarray:
-    """Legacy display/plugin-migration helper (observation providers own task offsets)."""
-    if cfg.station.ready_center:
-        return np.asarray(cfg.station.ready_center, dtype=np.float64)
-    return np.zeros(3, dtype=np.float64)
-
-
-def resolve_span(cfg: StationConfig, arm_cfg: Any = None, joint_count: int = 7) -> np.ndarray:
-    count = max(1, int(joint_count))
-    if cfg.station.bounce_span:
-        span = np.asarray(cfg.station.bounce_span, dtype=np.float64)
-        if span.shape == (count,):
-            return span
-        return np.full(count, float(span[0]) if span.size else 0.15, dtype=np.float64)
-    return np.full(count, 0.25, dtype=np.float64)
-
-
 def control_config(cfg: StationConfig, arm_cfg: Any = None, joint_count: int = 7) -> ControlConfig:
-    """Generic control-loop timing/safety config (no task-specific semantics)."""
+    """Generic control-loop timing/safety config."""
     return ControlConfig(
         control_hz=cfg.station.control_hz,
         max_speed=cfg.station.max_speed,
@@ -101,7 +82,6 @@ def create_policy(
     cfg: StationConfig,
     creds: Credentials,
     ready: np.ndarray,
-    ready_center: np.ndarray | None = None,
     selection: Any = None,
     *,
     registry: PolicyRegistry | None = None,
@@ -127,29 +107,12 @@ def create_policy(
             cfg=cfg,
             creds=creds,
             ready=ready,
-            ready_center=ready_center,
             settings=policy_settings(cfg, creds),
             actuation_spec=actuation_spec,
             action_width=action_width,
             camera_manager=camera_manager,
             video_max_age_s=(cfg.policy.video_max_age_s if camera_manager is not None else None),
         )
-    if backend == "local":
-        if not cfg.policy.npz_path:
-            raise RunnerError("policy.npz_path is required when policy.backend is 'local'")
-        effective_space = selected.effective_action_space
-        if effective_space != "joint":
-            raise PolicyCompatibilityError(
-                f"local policy backend supports only action_space 'joint', got {effective_space!r}"
-            )
-        configured = (cfg.policy.checkpoint or "").strip()
-        if selected.checkpoint and configured and selected.checkpoint != configured:
-            raise PolicyCompatibilityError(
-                f"local policy backend cannot switch checkpoint: configured {configured!r}, "
-                f"requested {selected.checkpoint!r}"
-            )
-        factory = load_policy_plugin_factory("local")
-        return factory(cfg, selected.checkpoint)
     raise RunnerError(f"unsupported policy backend: {backend!r}")
 
 
@@ -183,7 +146,6 @@ def default_gui_policy_factory(
     cfg: StationConfig,
     creds: Credentials,
     ready: np.ndarray,
-    ready_center: np.ndarray,
     selection: Any = None,
     *,
     registry: PolicyRegistry | None = None,
@@ -204,7 +166,6 @@ def default_gui_policy_factory(
         cfg,
         creds,
         ready,
-        ready_center,
         selection,
         registry=registry,
         actuation_spec=actuation_spec,
@@ -218,7 +179,7 @@ def preflight_policy_support(
     policy: Any,
     *,
     cfg: StationConfig | None = None,
-    pipeline: Any = None,
+    state_resolver: Any = None,
     cameras: Any = None,
     actuation_spec: Any = None,
     ready: Any = None,
@@ -226,7 +187,7 @@ def preflight_policy_support(
 ) -> PreflightResult:
     """Runs the contract resolver preflight for a policy and a driver."""
     resolver = ContractResolver(
-        cfg, driver, pipeline, cameras, actuation_spec=actuation_spec, ready=ready
+        cfg, driver, state_resolver, cameras, actuation_spec=actuation_spec, ready=ready
     )
     config = getattr(policy, "embodiment_config", None)
     if not isinstance(config, Mapping):
@@ -244,13 +205,12 @@ def preflight_policy_support(
     extra_required = getattr(policy, "required_state_parts", None)
     if callable(extra_required):
         extra_required = extra_required()
-    if extra_required and pipeline is not None:
-        missing = pipeline.missing_parts(list(extra_required))
+    if extra_required:
+        missing = resolver.state_resolver.missing_parts(list(extra_required))
         if missing:
             result.missing_parts = sorted(set(result.missing_parts) | set(missing))
             result.errors.append(
-                f"driver/pipeline cannot provide state part(s) {missing} required by the model; "
-                f"installed providers: {', '.join(pipeline.provider_names) or 'none'}"
+                f"driver cannot provide state part(s) {missing} required by the model"
             )
             result.ok = False
     return result
@@ -263,7 +223,7 @@ def ensure_observation_support(driver: Any, policy: Any) -> None:
         required = required()
     if not required:
         return
-    supported = {"arm_q", "joint_pos", "arm_dq", "joint_vel", "last_action"}
+    supported = {"arm_q", "joint_pos", "arm_dq", "joint_vel"}
     try:
         spec = driver.actuation_spec() if hasattr(driver, "actuation_spec") else ()
         supported |= {str(getattr(a, "name", "")) for a in spec}
@@ -280,7 +240,7 @@ def ensure_observation_support(driver: Any, policy: Any) -> None:
 
 
 def collect_observations(driver: Any, task: Any) -> dict[str, Any]:
-    """Deprecated; observations now flow through :class:`ObservationPipeline`."""
+    """Deprecated; state parts are resolved by :class:`StateResolver`."""
     return {}
 
 
@@ -413,11 +373,10 @@ class StationService:
         self._target = np.zeros(7, dtype=np.float64)
         self._cameras: dict[str, Any] = {}
         self._camera_refs: dict[str, int] = {}
-        self._pipeline: Any = None
+        self._state: Any = None
         self._camera_manager: CameraManager | None = None
         self._actuation: tuple[Any, ...] = ()
         self._contract_warnings: list[str] = []
-        self._action_adapter_name: str = ""
 
     def _runtime_capabilities(self, driver: Any = None) -> dict[str, Any]:
         caps = capabilities(self.cfg)
@@ -433,11 +392,10 @@ class StationService:
                 caps["actuators"] = [
                     a.to_dict() if hasattr(a, "to_dict") else dict(a) for a in self._actuation
                 ]
-        pipeline = self._pipeline
-        if pipeline is not None:
+        state = self._state
+        if state is not None:
             try:
-                caps["observation_parts"] = pipeline.observation_parts()
-                caps["observation_plugins"] = pipeline.provider_names
+                caps["observation_parts"] = state.available_parts()
             except Exception:  # noqa: BLE001
                 pass
         manager = self._camera_manager
@@ -447,12 +405,6 @@ class StationService:
                 caps["camera_sources"] = manager.camera_sources()
             except Exception:  # noqa: BLE001
                 pass
-        if self._action_adapter_name:
-            caps["action_adapter"] = self._action_adapter_name
-        elif not caps.get("action_adapter") and self._controller is not None:
-            caps["action_adapter"] = getattr(
-                self._controller.action_adapter, "name", ""
-            )
         return caps
 
     # -- logging -------------------------------------------------------------------
@@ -503,8 +455,6 @@ class StationService:
         if self._started:
             return self
         apply_credentials_to_env(self.creds, self.cfg)
-        for warning in migration_warnings(self.cfg):
-            self._log("warn", warning)
         device_id = self.cfg.robot.id
         if not device_id:
             if self.local or resolve_driver_plugin(self.cfg.driver) == "fake":
@@ -520,6 +470,14 @@ class StationService:
         session_id = f"{self.session_prefix}-{uuid.uuid4().hex}"
         lock = LocalLock(device_id)
         lock.acquire(session_id, device_id)
+        unknown_cameras = sorted(
+            {cam.type for cam in self.cfg.cameras.values() if cam.type and cam.type not in available_camera_types()}
+        )
+        if unknown_cameras:
+            raise RunnerError(
+                f"unknown camera type(s) {unknown_cameras}; available: {', '.join(available_camera_types())}. "
+                "Install the driver plugin that provides the camera type."
+            )
         drv = self._driver_override or create_driver(self.cfg, read_only=self.dry_run)
         open_driver = False
         try:
@@ -534,17 +492,10 @@ class StationService:
                 drv, actuation, arm.home, gripper_home=getattr(arm, "gripper_home", None)
             )
             joint_count = sum(1 for a in actuation if getattr(a, "kind", "joint") == "joint")
-            ready_center = resolve_ready_center(self.cfg, arm_cfg)
             self._actuation = actuation
             camera_manager = CameraManager(self.cfg, driver=drv, background=True)
-            pipeline = build_observation_pipeline(
-                self.cfg,
-                drv,
-                camera_manager,
-                actuation=actuation,
-                action_width=len(actuation),
-            )
-            for warning in pipeline.load_warnings:
+            state_resolver = StateResolver(drv, actuation=actuation)
+            for warning in state_resolver.load_warnings:
                 self._log("warn", warning)
             ctrl_cfg = control_config(self.cfg, arm_cfg, joint_count)
             embodiment = (self.cfg.robot.embodiment or "").strip()
@@ -556,8 +507,6 @@ class StationService:
             task = make_task(
                 embodiment,
                 joint_count=joint_count,
-                ready=ready,
-                ready_center=ready_center,
                 observation_schema=self.cfg.policy.observation_schema,
                 action_schema=self.cfg.policy.action_schema,
                 embodiment_config=self.cfg.policy.embodiment_config,
@@ -569,7 +518,7 @@ class StationService:
                 ctrl_cfg,
                 dry_run=self.dry_run,
                 task=task,
-                observation_pipeline=pipeline,
+                state_resolver=state_resolver,
                 actuation_spec=actuation,
                 action_schema=self.cfg.policy.action_schema,
             )
@@ -617,7 +566,7 @@ class StationService:
                 self._open_driver = open_driver
                 self._controller = controller
                 self._ctrl_cfg = ctrl_cfg
-                self._pipeline = pipeline
+                self._state = state_resolver
                 self._camera_manager = camera_manager
                 self._link = link
                 self._policy = None
@@ -638,12 +587,6 @@ class StationService:
             self._start_live()
             return self
         except BaseException:
-            pipeline_local = locals().get("pipeline")
-            if pipeline_local is not None:
-                try:
-                    pipeline_local.close()
-                except Exception:  # noqa: BLE001
-                    pass
             cam_local = locals().get("camera_manager")
             if cam_local is not None:
                 try:
@@ -705,7 +648,7 @@ class StationService:
         return {"enabled": self._live_enabled_effective(), "connected": False}
 
     def _reset_episode(self, controller: StationController) -> bool:
-        """Generic per-episode hook: resets the policy session and observation providers."""
+        """Generic per-episode hook: resets the policy session and driver episode state."""
         if self.dry_run:
             return False
         policy = self._policy
@@ -715,13 +658,13 @@ class StationService:
                 reset_policy()
             except Exception as exc:  # noqa: BLE001
                 self._log("warn", f"policy episode reset failed: {exc}")
-        pipeline = self._pipeline
-        if pipeline is None:
+        state = self._state
+        if state is None:
             return False
         try:
-            reset = bool(pipeline.reset_episode())
+            reset = bool(state.reset_episode())
         except Exception as exc:  # noqa: BLE001
-            self._log("warn", f"observation episode reset failed: {exc}")
+            self._log("warn", f"driver episode reset failed: {exc}")
             return False
         if reset:
             self._log("info", "episode reset")
@@ -763,11 +706,6 @@ class StationService:
                     link.close("OFFLINE")
                 except Exception as exc:  # noqa: BLE001
                     self._log("warn", f"link close warning: {exc}")
-            if self._pipeline is not None:
-                try:
-                    self._pipeline.close()
-                except Exception as exc:  # noqa: BLE001
-                    self._log("warn", f"observation pipeline close warning: {exc}")
             if self._camera_manager is not None:
                 try:
                     self._camera_manager.close()
@@ -796,10 +734,9 @@ class StationService:
             self._policy_selection = None
             self._lock = None
             self._open_driver = False
-            self._pipeline = None
+            self._state = None
             self._camera_manager = None
             self._actuation = ()
-            self._action_adapter_name = ""
             return result
 
     def restart(self, *, autostart: bool = False) -> "StationService":
@@ -955,7 +892,6 @@ class StationService:
             self.cfg,
             self.creds,
             controller.ready,
-            self._ready_center(),
             selection=selection,
             registry=self._policy_registry,
             actuation_spec=self._actuation,
@@ -963,22 +899,18 @@ class StationService:
             camera_manager=self._camera_manager,
         )
 
-    def _ready_center(self) -> np.ndarray:
-        arm_cfg = getattr(self._drv, "_arm_cfg", None) if self._drv is not None else None
-        return resolve_ready_center(self.cfg, arm_cfg)
-
     def _prepare_policy(
         self,
         controller: StationController,
         policy: Any,
         selection: PolicySelection | None = None,
     ) -> None:
-        """Contract preflight + action adapter resolution + controller wiring."""
-        pipeline = self._pipeline
+        """Contract preflight and controller wiring."""
+        state_resolver = self._state
         resolver = ContractResolver(
             self.cfg,
             controller.driver,
-            pipeline,
+            state_resolver,
             self._camera_manager,
             actuation_spec=self._actuation or controller.actuation,
             ready=controller.ready,
@@ -1003,13 +935,12 @@ class StationService:
         extra_required = getattr(policy, "required_state_parts", None)
         if callable(extra_required):
             extra_required = extra_required()
-        if extra_required and pipeline is not None:
-            missing = pipeline.missing_parts(list(extra_required))
+        if extra_required:
+            missing = state_resolver.missing_parts(list(extra_required))
             if missing:
                 result.missing_parts = sorted(set(result.missing_parts) | set(missing))
                 result.errors.append(
-                    f"observation pipeline cannot provide state part(s) {missing} required by the "
-                    f"model; installed providers: {', '.join(pipeline.provider_names) or 'none'}"
+                    f"driver cannot provide state part(s) {missing} required by the model"
                 )
                 result.ok = False
         for warning in result.warnings:
@@ -1023,9 +954,6 @@ class StationService:
         if not result.ok:
             raise PolicyCompatibilityError("; ".join(result.errors))
         self._contract_warnings = list(result.warnings)
-        if result.adapter is not None:
-            controller.set_action_adapter(result.adapter)
-            self._action_adapter_name = result.action_adapter
         controller.set_policy(policy)
         # Update heartbeat/registration capabilities with runtime details.
         link = self._link
@@ -1082,7 +1010,6 @@ class StationService:
                         self.cfg,
                         self.creds,
                         controller.ready,
-                        self._ready_center(),
                         registry=self._policy_registry,
                         actuation_spec=self._actuation,
                         action_width=controller.action_dim,
@@ -1295,17 +1222,15 @@ class StationService:
             dq = self._dq.tolist()
             target = self._target.tolist()
         if controller is not None:
-            ready_for_span = controller.ready
-            span = resolve_span(self.cfg, None, int(ready_for_span.size))
             limits = controller.limits
             low = limits[:, 0].tolist()
             high = limits[:, 1].tolist()
         else:
-            span = resolve_span(self.cfg)
             _, arm = self.cfg.primary_arm()
             ready = np.asarray(arm.home, dtype=np.float64)
-            low = (ready - span).tolist()
-            high = (ready + span).tolist()
+            low = (ready - 0.25).tolist()
+            high = (ready + 0.25).tolist()
+        span = (np.asarray(high, dtype=np.float64) - np.asarray(low, dtype=np.float64)) / 2.0
 
         if controller is not None:
             state = controller.state.value
@@ -1557,7 +1482,6 @@ class StationService:
             embodiment=payload.get("embodiment") or None,
             checkpoint=payload.get("checkpoint") or None,
             driver_mode=payload.get("driver_mode") or None,
-            project_dir=payload.get("project_dir") or None,
             cameras=camera_map,
         )
 
@@ -1684,7 +1608,6 @@ class StationService:
             embodiment=payload.get("embodiment") or None,
             checkpoint=payload.get("checkpoint") or None,
             driver_mode=payload.get("driver_mode") or None,
-            project_dir=payload.get("project_dir") or None,
             camera_specs=_camera_specs(payload.get("cameras")),
             dry_run=bool(payload.get("dry_run", False)),
             dry_run_s=float(payload.get("dry_run_s") or 0.5),
@@ -1727,8 +1650,6 @@ class StationService:
                 "robot": data["robot"],
                 "cameras": data["cameras"],
                 "live": data["live"],
-                "observations": data.get("observations", {}),
-                "actions": data.get("actions", {}),
             },
             sort_keys=True,
             default=str,

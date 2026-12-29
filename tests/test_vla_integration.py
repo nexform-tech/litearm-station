@@ -16,7 +16,6 @@ CONFIG8 = {
         "arm_q": [0, 7],
         "arm_dq": [7, 14],
         "gripper": [14, 15],
-        "last_action": [15, 23],
     },
     "action": {"right_arm": [0, 7], "right_grip": [7, 8]},
     "video": {"wrist": "observation.images.wrist"},
@@ -27,7 +26,7 @@ class FakeVlaPolicy:
     action_hz = 30.0
     action_space = "joint"
     embodiment_config = CONFIG8
-    required_state_parts = ["arm_q", "arm_dq", "gripper", "last_action"]
+    required_state_parts = ["arm_q", "arm_dq", "gripper"]
 
     def __init__(self) -> None:
         self.calls = 0
@@ -59,7 +58,7 @@ class VlaServiceIntegrationTest(unittest.TestCase):
     def _cfg(self, with_camera: bool = True) -> StationConfig:
         cfg = StationConfig()
         cfg.robot.id = "dev_1"
-        cfg.robot.embodiment = "litearm-pingpong"
+        cfg.robot.embodiment = "litearm"
         cfg.driver.mode = "fake"
         cfg.arms["follower_l"] = ArmConfig(home=[0.1, -0.2, 0.3, 0.0, 0.2, -0.1, 0.0])
         cfg.station.heartbeat_interval_s = 0.05
@@ -88,9 +87,8 @@ class VlaServiceIntegrationTest(unittest.TestCase):
             self.assertTrue(res["ok"], res)
             time.sleep(0.15)
             self.assertGreaterEqual(policy.calls, 1)
-            self.assertEqual(policy.obs[0].shape, (23,))
+            self.assertEqual(policy.obs[0].shape, (15,))
             caps = service._runtime_capabilities()
-            self.assertEqual(caps["action_adapter"], "absolute_actuation")
             self.assertIn("wrist", caps["video_roles"])
             self.assertEqual(len(caps["actuators"]), 8)
             snap = service.snapshot()

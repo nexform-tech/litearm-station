@@ -9,24 +9,23 @@ from unittest import mock
 
 import numpy as np
 
-from litearm_station.config import ArmConfig, CameraConfig, Credentials, ObservationConfig, StationConfig
+from litearm_station.config import ArmConfig, CameraConfig, Credentials, StationConfig
 from litearm_station.drivers.fake import FakeArmDriver
 from litearm_station.gui.service import StationService
 from litearm_station.policy_client import EmbodimentSpec, PolicyFatal, RemoteEmbodimentPolicy
 from litearm_station.settings import Settings
+from litearm_station.station.state import StateResolver
 from litearm_station.station.tasks import EmbodimentTask, make_task
 
 READY = np.zeros(7)
-CENTER = np.array([0.44, 0.0, 0.36])
 EMBODIMENT = {
     "state": {
         "arm_q": [0, 7],
         "arm_dq": [7, 14],
-        "ball_pos": [14, 17],
-        "ball_vel": [17, 20],
-        "last_action": [20, 27],
+        "aux_pos": [14, 17],
+        "aux_vel": [17, 20],
     },
-    "action": {"bounce_action": [0, 7]},
+    "action": {"joint": [0, 7]},
     "video": {"top": "observation.images.top"},
 }
 
@@ -61,7 +60,7 @@ class _FakeDream:
                         id="local/model",
                         servable=True,
                         cameras=["top"],
-                        embodiment="litearm-pingpong",
+                        embodiment="litearm",
                         embodiment_config=EMBODIMENT,
                     )
                 ]
@@ -73,7 +72,7 @@ class _FakeDream:
                 fake.observations.append((frames, dict(observation), timestamp))
 
             def get_action(self):
-                return {"per_key": {"action.bounce_action": [[0.1] * 7]}}
+                return {"per_key": {"action.joint": [[0.1] * 7]}}
 
             def reset_episode(self):
                 return None
@@ -87,9 +86,9 @@ class _FakeDream:
 class EmbodimentSpecTest(unittest.TestCase):
     def test_parses_state_and_action_spans(self) -> None:
         spec = EmbodimentSpec.from_config(EMBODIMENT)
-        self.assertEqual(spec.state_width, 27)
+        self.assertEqual(spec.state_width, 20)
         self.assertEqual(spec.action_width, 7)
-        self.assertEqual(spec.required_state_parts[2], "ball_pos")
+        self.assertEqual(spec.required_state_parts[2], "aux_pos")
         self.assertEqual(spec.video_roles, ("top",))
 
     def test_rejects_gap_in_state_spans(self) -> None:
@@ -101,18 +100,17 @@ class EmbodimentSpecTest(unittest.TestCase):
 class EmbodimentTaskTest(unittest.TestCase):
     def test_builds_flat_state_vector_from_observations(self) -> None:
         task = EmbodimentTask.from_config(7, EMBODIMENT)
-        self.assertIn("ball_pos", task.required_state_parts())
+        self.assertIn("aux_pos", task.required_state_parts())
         obs = task.build_obs(
             observations={
                 "arm_q": np.arange(7, dtype=float),
                 "arm_dq": np.ones(7),
-                "ball_pos": np.array([0.4, 0.0, 0.3]),
-                "ball_vel": np.array([0.0, 0.0, -1.0]),
-                "last_action": np.zeros(7),
+                "aux_pos": np.array([0.4, 0.0, 0.3]),
+                "aux_vel": np.array([0.0, 0.0, -1.0]),
             }
         )
         self.assertIsNotNone(obs)
-        self.assertEqual(obs.shape, (27,))
+        self.assertEqual(obs.shape, (20,))
         np.testing.assert_allclose(obs[0:7], np.arange(7))
         np.testing.assert_allclose(obs[14:17], [0.4, 0.0, 0.3])
 
@@ -122,21 +120,14 @@ class EmbodimentTaskTest(unittest.TestCase):
             observations={
                 "arm_q": np.zeros(7),
                 "arm_dq": np.zeros(7),
-                "last_action": np.zeros(7),
             }
         )
         self.assertIsNone(obs)
 
     def test_make_task_uses_embodiment_config_when_given(self) -> None:
-        task = make_task(
-            "litearm-pingpong",
-            joint_count=7,
-            ready=READY,
-            ready_center=CENTER,
-            embodiment_config=EMBODIMENT,
-        )
+        task = make_task("litearm", joint_count=7, embodiment_config=EMBODIMENT)
         self.assertIsInstance(task, EmbodimentTask)
-        self.assertEqual(task.observation_dim, 27)
+        self.assertEqual(task.observation_dim, 20)
 
 
 class RemoteEmbodimentPolicyTest(unittest.TestCase):
@@ -149,25 +140,39 @@ class RemoteEmbodimentPolicyTest(unittest.TestCase):
         settings = Settings(api_key="lta_key", checkpoint="local/model", strict=True, retries=0)
         with mock.patch("litearm_station.policy_client._settings.ensure_dream_importable"), \
                 mock.patch.dict(sys.modules, {"dream": wrapper}):
-            policy = RemoteEmbodimentPolicy(
-                settings, READY, CENTER, prompt="bounce"
-            ).open()
-            obs = np.arange(27, dtype=float)
+            policy = RemoteEmbodimentPolicy(settings, READY, prompt="demo").open()
+            obs = np.arange(20, dtype=float)
             action = policy(obs)
         self.assertEqual(fake.opened[0]["checkpoint"], "local/model")
         self.assertEqual(fake.opened[0]["embodiment"], EMBODIMENT)
         frames, observation, _ = fake.observations[0]
         self.assertEqual(list(frames), ["video.top"])
-        self.assertEqual(observation["prompt"], "bounce")
+        self.assertEqual(observation["prompt"], "demo")
         np.testing.assert_allclose(observation["state.arm_q"], np.arange(7))
-        np.testing.assert_allclose(observation["state.ball_pos"], np.arange(14, 17))
+        np.testing.assert_allclose(observation["state.aux_pos"], np.arange(14, 17))
         self.assertEqual(action.shape, (1, 7))
         np.testing.assert_allclose(action[0], [0.1] * 7)
-        self.assertEqual(policy.required_state_parts, ["arm_q", "arm_dq", "ball_pos", "ball_vel", "last_action"])
+        self.assertEqual(policy.required_state_parts, ["arm_q", "arm_dq", "aux_pos", "aux_vel"])
+
+
+class LocalStateDriver(FakeArmDriver):
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.reset_calls = 0
+
+    def local_state_parts(self):
+        return {"aux_pos": 3, "aux_vel": 3}
+
+    def read_local_state_parts(self, parts=None):
+        return {"aux_pos": np.array([0.44, 0.0, 0.4]), "aux_vel": np.zeros(3)}
+
+    def reset_episode(self) -> bool:
+        self.reset_calls += 1
+        return True
 
 
 class RequiredPolicy:
-    required_state_parts = ["ball_pos", "ball_vel"]
+    required_state_parts = ["aux_pos", "aux_vel"]
     embodiment_config = EMBODIMENT
     dream_client = None
     stats = None
@@ -177,48 +182,6 @@ class RequiredPolicy:
 
     def close(self):
         return None
-
-
-class _FakeObservationEntryPoint:
-    def __init__(self, name: str, factory) -> None:
-        self.name = name
-        self.value = f"tests:{name}"
-        self._factory = factory
-
-    def load(self):
-        return self._factory
-
-
-class _BallPartsProvider:
-    name = "fake-ball"
-
-    def __init__(self) -> None:
-        self.reset_calls = 0
-
-    def open(self, ctx) -> None:
-        self.ctx = ctx
-
-    def close(self) -> None:
-        pass
-
-    def provides(self):
-        return {"ball_pos": 3, "ball_vel": 3}
-
-    def read(self, parts, *, now):
-        from litearm_station.observations import ObservationSample
-
-        out = {}
-        if "ball_pos" in parts:
-            out["ball_pos"] = ObservationSample(
-                np.array([0.44, 0.0, 0.4]), timestamp=now, age_s=0.0
-            )
-        if "ball_vel" in parts:
-            out["ball_vel"] = ObservationSample(np.zeros(3), timestamp=now, age_s=0.0)
-        return out
-
-    def reset_episode(self) -> bool:
-        self.reset_calls += 1
-        return True
 
 
 class PreflightTest(unittest.TestCase):
@@ -237,7 +200,7 @@ class PreflightTest(unittest.TestCase):
     def _cfg(self) -> StationConfig:
         cfg = StationConfig()
         cfg.robot.id = "dev_1"
-        cfg.robot.embodiment = "litearm-pingpong"
+        cfg.robot.embodiment = "litearm"
         cfg.driver.mode = "fake"
         cfg.arms["follower_l"] = ArmConfig(home=READY.tolist())
         cfg.station.heartbeat_interval_s = 0.05
@@ -248,7 +211,7 @@ class PreflightTest(unittest.TestCase):
 
     def test_start_refused_when_driver_cannot_provide_required_parts(self) -> None:
         creds = Credentials(api_key="lta_key", api_url="http://localhost:3000")
-        driver = FakeArmDriver(q0=READY)  # no ball source configured
+        driver = FakeArmDriver(q0=READY)
         service = StationService(
             self._cfg(), creds, driver=driver, policy_factory=lambda: RequiredPolicy(),
             live_enabled=False, local=True,
@@ -257,32 +220,43 @@ class PreflightTest(unittest.TestCase):
         try:
             res = service.command("start")
             self.assertFalse(res["ok"])
-            self.assertIn("ball_pos", res["message"])
+            self.assertIn("aux_pos", res["message"])
             self.assertNotEqual(service.snapshot()["station"]["state"], "running")
         finally:
             service.shutdown()
 
-    def test_start_allowed_when_provider_supplies_required_parts(self) -> None:
-        import litearm_station.observations as obs_mod
-
+    def test_start_allowed_when_driver_supplies_local_parts(self) -> None:
         creds = Credentials(api_key="lta_key", api_url="http://localhost:3000")
-        cfg = self._cfg()
-        cfg.observations["ball"] = ObservationConfig(plugin="fake-ball")
-        provider = _BallPartsProvider()
-        entry = _FakeObservationEntryPoint("fake-ball", lambda ctx: provider)
-        driver = FakeArmDriver(q0=READY)
-        with mock.patch.object(obs_mod, "observation_entry_points", return_value=[entry]):
-            service = StationService(
-                cfg, creds, driver=driver, policy_factory=lambda: RequiredPolicy(),
-                live_enabled=False, local=True,
-            )
-            service.start()
+        driver = LocalStateDriver(q0=READY)
+        service = StationService(
+            self._cfg(), creds, driver=driver, policy_factory=lambda: RequiredPolicy(),
+            live_enabled=False, local=True,
+        )
+        service.start()
         try:
             res = service.command("start")
             self.assertTrue(res["ok"], res)
-            self.assertGreaterEqual(provider.reset_calls, 1)
+            self.assertGreaterEqual(driver.reset_calls, 1)
         finally:
             service.shutdown()
+
+
+class StateResolverTest(unittest.TestCase):
+    def test_reads_core_and_local_parts(self) -> None:
+        driver = LocalStateDriver(q0=READY)
+        driver.open()
+        resolver = StateResolver(driver, actuation=driver.actuation_spec())
+        self.assertIn("arm_q", resolver.available_parts())
+        self.assertIn("aux_pos", resolver.available_parts())
+        values = resolver.read(
+            {"arm_q": 7, "arm_dq": 7, "aux_pos": 3},
+            pos=np.zeros(7),
+            vel=np.ones(7),
+        )
+        self.assertEqual(values["arm_q"].shape, (7,))
+        np.testing.assert_allclose(values["aux_pos"], [0.44, 0.0, 0.4])
+        with self.assertRaises(Exception):
+            resolver.read({"missing": 3}, pos=np.zeros(7), vel=np.zeros(7))
 
 
 if __name__ == "__main__":

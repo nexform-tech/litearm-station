@@ -18,12 +18,11 @@ def _check_model_contract(
 ) -> None:
     """Prints the ContractResolver preflight report for one model record."""
     try:
-        from .actions import default_action_adapter_registry
         from .cameras import CameraManager
         from .contract import ContractResolver
         from .drivers import create_driver
-        from .observations import build_observation_pipeline
         from .settings import ensure_dream_importable
+        from .station.state import StateResolver
 
         ensure_dream_importable()
         import dream  # noqa: F401
@@ -45,25 +44,24 @@ def _check_model_contract(
             try:
                 actuation = tuple(drv.actuation_spec())
                 manager = CameraManager(cfg, driver=drv, background=False)
-                pipeline = build_observation_pipeline(
-                    cfg, drv, manager, actuation=actuation, action_width=len(actuation)
-                )
-                resolver = ContractResolver(cfg, drv, pipeline, manager, actuation_spec=actuation)
+                state_resolver = StateResolver(drv, actuation=actuation)
+                resolver = ContractResolver(cfg, drv, state_resolver, manager, actuation_spec=actuation)
                 contract = getattr(matched, "embodiment_config", None)
                 report = resolver.report(None, embodiment_config=contract)
                 if report["ok"]:
                     record(
                         "model contract",
                         True,
-                        f"{model_id}: adapter={report['action_adapter']} "
-                        f"parts={list(report['observation_parts'])} roles={report['video_roles']}",
+                        f"{model_id}: parts={list(report['observation_parts'])} "
+                        f"roles={report['video_roles']} "
+                        f"available={report['available_state_parts']}",
                     )
                 else:
                     record("model contract", False, "; ".join(report["errors"]))
                 for warning in report["warnings"]:
                     stdout_detail = f"{model_id}: {warning}"
                     record("model contract warning", True, stdout_detail, warn_only=True)
-                pipeline.close()
+                state_resolver.close()
                 manager.close()
             finally:
                 drv.close()
@@ -84,6 +82,7 @@ def run_doctor(
     stdout: Callable[[str], None] = print,
     skip_policy: bool = False,
     model: str | None = None,
+    plugins: bool = False,
 ) -> int:
     results: list[tuple[str, str, str]] = []
 
@@ -140,6 +139,30 @@ def run_doctor(
     cameras = discover_cameras()
     record("cameras", bool(cameras), ", ".join(cameras) if cameras else "none found", warn_only=True)
 
+    from .cameras import available_camera_types
+
+    camera_types = available_camera_types()
+    unknown_cameras = sorted(
+        f"{name}={cam.type}"
+        for name, cam in cfg.cameras.items()
+        if cam.type and cam.type not in camera_types
+    )
+    record(
+        "camera types",
+        not unknown_cameras,
+        "ok" if not unknown_cameras else
+        f"unknown camera type(s): {', '.join(unknown_cameras)}; available: {', '.join(camera_types)}. "
+        "Install the driver plugin that provides the missing camera type.",
+    )
+    if plugins:
+        from .drivers import discover_driver_plugins
+
+        record(
+            "plugins",
+            True,
+            f"drivers={sorted(discover_driver_plugins())} camera_types={camera_types}",
+        )
+
     if not skip_policy and cfg.policy.backend == "platform":
         if not creds.configured:
             record("policy endpoint", False, "skipped: no API key", warn_only=True)
@@ -151,7 +174,7 @@ def run_doctor(
                 ensure_dream_importable()
                 settings = build_policy_settings(cfg, creds)
                 t0 = time.perf_counter()
-                policy = create_policy(cfg, creds, _zeros(7), _zeros(3))
+                policy = create_policy(cfg, creds, _zeros(7))
                 close = getattr(policy, "close", None)
                 if callable(close):
                     close()

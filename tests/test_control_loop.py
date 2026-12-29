@@ -4,10 +4,8 @@ import unittest
 
 import numpy as np
 
-from litearm_station.certification import certify_driver
 from litearm_station.config import ArmConfig, StationConfig, config_from_dict, config_to_dict, ConfigError
 from litearm_station.drivers.fake import FakeArmDriver
-from litearm_driver_so101 import So101SimDriver
 from litearm_station.embodiment import get_embodiment
 from litearm_station.station.chunks import ChunkConfig, ChunkPlayer
 from litearm_station.station.controller import ControlConfig, StationController, StationState
@@ -116,22 +114,22 @@ class EmbodimentTaskLegacyTest(unittest.TestCase):
 
 class GenericControllerTest(unittest.TestCase):
     def test_generic_controller_plays_chunks_and_stops_on_starvation(self) -> None:
-        driver = So101SimDriver(max_joint_speed=0.8, q0=SO_READY)
+        driver = FakeArmDriver(max_joint_speed=0.8, q0=READY)
         driver.open()
         clock = FakeClock()
-        rows = np.full((4, 6), 0.5)
+        rows = np.full((4, 7), 0.5)
         policy = CountingPolicy(rows=rows, action_hz=10.0)
-        task = EmbodimentTask(6, [("arm_q", 0, 6), ("arm_dq", 6, 12)])
+        task = EmbodimentTask(7, [("arm_q", 0, 7), ("arm_dq", 7, 14)])
         cfg = ControlConfig(
             control_hz=50.0, max_speed=0.5,
             watchdog_timeout_s=0.5, chunk_hold_s=0.2, chunk_decelerate_s=0.4, chunk_timeout_s=0.8,
         )
-        ctrl = StationController(driver, SO_READY, cfg, policy=policy, clock=clock, task=task)
+        ctrl = StationController(driver, READY, cfg, policy=policy, clock=clock, task=task)
         ctrl.start()
         # Chunk duration = 4/10 = 0.4s; refresh only near end.
         for i in range(10):
             clock.t += 0.02
-            res = ctrl.tick(SO_READY, np.zeros(6), now=clock.t)
+            res = ctrl.tick(READY, np.zeros(7), now=clock.t)
             self.assertTrue(res.active)
             self.assertEqual(res.chunk_phase, "fresh")
         self.assertEqual(policy.calls, 1, "cached chunk must not call the model every tick")
@@ -144,7 +142,7 @@ class GenericControllerTest(unittest.TestCase):
         clock.t = 0.45  # chunk started at 0.02, ends at 0.42; past refresh -> 1D return
         for _ in range(20):
             clock.t += 0.02
-            res = ctrl.tick(SO_READY, np.zeros(6), now=clock.t)
+            res = ctrl.tick(READY, np.zeros(7), now=clock.t)
             phases.append(res.chunk_phase)
             if ctrl.state != StationState.RUNNING:
                 break
@@ -154,7 +152,7 @@ class GenericControllerTest(unittest.TestCase):
     def test_chunk_starvation_with_unavailable_policy_enters_safe_stop(self) -> None:
         from litearm_station.policy_client import PolicyUnavailable
 
-        driver = So101SimDriver(max_joint_speed=0.8, q0=SO_READY)
+        driver = FakeArmDriver(max_joint_speed=0.8, q0=READY)
         driver.open()
         clock = FakeClock()
         calls = {"n": 0}
@@ -162,21 +160,21 @@ class GenericControllerTest(unittest.TestCase):
         def policy(obs):
             calls["n"] += 1
             if calls["n"] == 1:
-                return np.full((2, 6), 0.2, dtype=np.float32)
+                return np.full((2, 7), 0.2, dtype=np.float32)
             raise PolicyUnavailable("timeout")
 
-        task = EmbodimentTask(6, [("arm_q", 0, 6), ("arm_dq", 6, 12)])
+        task = EmbodimentTask(7, [("arm_q", 0, 7), ("arm_dq", 7, 14)])
         cfg = ControlConfig(
             control_hz=50.0, max_speed=0.5,
             chunk_hold_s=0.1, chunk_decelerate_s=0.2, chunk_timeout_s=0.4,
             policy_action_hz=10.0,
         )
-        ctrl = StationController(driver, SO_READY, cfg, policy=policy, clock=clock, task=task)
+        ctrl = StationController(driver, READY, cfg, policy=policy, clock=clock, task=task)
         ctrl.start()
         phases = []
         for i in range(60):
             clock.t += 0.02
-            res = ctrl.tick(SO_READY, np.zeros(6), now=clock.t)
+            res = ctrl.tick(READY, np.zeros(7), now=clock.t)
             phases.append(res.chunk_phase)
             if ctrl.state != StationState.RUNNING:
                 break
@@ -187,30 +185,30 @@ class GenericControllerTest(unittest.TestCase):
         self.assertEqual(ctrl.summary()["chunks"]["expired"], 1)
 
     def test_estop_and_watchdog_override_chunk_playback(self) -> None:
-        driver = So101SimDriver(max_joint_speed=0.8, q0=SO_READY)
+        driver = FakeArmDriver(max_joint_speed=0.8, q0=READY)
         driver.open()
         clock = FakeClock()
-        policy = CountingPolicy(rows=np.full((4, 6), 0.1), action_hz=10.0)
+        policy = CountingPolicy(rows=np.full((4, 7), 0.1), action_hz=10.0)
         cfg = ControlConfig(
             control_hz=50.0, max_speed=0.5, watchdog_timeout_s=0.3,
         )
         ctrl = StationController(
-            driver, SO_READY, cfg, policy=policy, clock=clock,
-            task=EmbodimentTask(6, [("arm_q", 0, 6), ("arm_dq", 6, 12)]),
+            driver, READY, cfg, policy=policy, clock=clock,
+            task=EmbodimentTask(7, [("arm_q", 0, 7), ("arm_dq", 7, 14)]),
         )
         ctrl.start()
         clock.t = 0.02
-        self.assertTrue(ctrl.tick(SO_READY, np.zeros(6), now=clock.t).active)
+        self.assertTrue(ctrl.tick(READY, np.zeros(7), now=clock.t).active)
         ctrl.emergency_stop("estop")
         self.assertEqual(ctrl.state, StationState.SAFE_STOP)
         ctrl.start()
         clock.t = 0.5
-        ctrl.tick(SO_READY, np.zeros(6), now=clock.t)
+        ctrl.tick(READY, np.zeros(7), now=clock.t)
         self.assertEqual(ctrl.state, StationState.SAFE_STOP)
         self.assertIn("watchdog", ctrl.reason)
 
 
-class So101ConfigAndCertificationTest(unittest.TestCase):
+class So101ConfigTest(unittest.TestCase):
     def _cfg(self) -> StationConfig:
         cfg = StationConfig()
         cfg.robot.id = "dev_so101"
@@ -233,24 +231,6 @@ class So101ConfigAndCertificationTest(unittest.TestCase):
         caps = capabilities(cfg)
         self.assertEqual(caps["embodiment"], "so101")
         self.assertEqual(caps["driver_plugin"], "so101")
-
-    def test_certification_suite_passes_for_so101(self) -> None:
-        report = certify_driver(self._cfg(), plugin="so101", long_run_steps=300)
-        self.assertTrue(report["passed"], report)
-        for name in ("dry_run", "limits", "estop", "disconnect", "watchdog", "long_run"):
-            self.assertIn(name, report["checks"])
-            self.assertTrue(report["checks"][name]["ok"], report["checks"][name])
-
-    def test_so101_driver_limits_and_embodiment(self) -> None:
-        drv = So101SimDriver(max_joint_speed=0.8, q0=SO_READY)
-        desc = drv.describe()
-        self.assertEqual(desc.id, "so101")
-        self.assertEqual(desc.joint_count, 6)
-        drv.open()
-        with self.assertRaises(Exception):
-            drv.command(np.zeros(7))
-        with self.assertRaises(Exception):
-            drv.command(np.array([0.0, 0.0, 0.0, 0.0, 0.0, 5.0]))
 
 
 if __name__ == "__main__":

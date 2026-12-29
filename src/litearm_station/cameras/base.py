@@ -6,8 +6,6 @@ from pathlib import Path
 
 import numpy as np
 
-from ..discovery import discover_cameras
-
 
 class CameraError(Exception):
     """Camera could not be opened or read."""
@@ -113,30 +111,3 @@ class V4l2Camera(CameraSource):
         if self._cap is not None:
             self._cap.release()
             self._cap = None
-
-
-def create_camera(name: str, camera_cfg, driver=None) -> CameraSource:
-    kind = getattr(camera_cfg, "type", "") or ""
-    device = getattr(camera_cfg, "device", "") or ""
-    width = int(getattr(camera_cfg, "width", 640) or 640)
-    height = int(getattr(camera_cfg, "height", 480) or 480)
-    if kind == "fake":
-        return FakeCamera(name=name)
-    if kind == "mujoco":
-        from .mujoco import MuJoCoCamera
-
-        if driver is None:
-            raise CameraError(f"camera {name}: type 'mujoco' needs the simulation driver")
-        return MuJoCoCamera(name=name, driver=driver, camera_cfg=camera_cfg)
-    if kind == "v4l2":
-        if not device:
-            raise CameraError(f"camera {name}: type 'v4l2' needs a device path")
-        return V4l2Camera(device=device, name=name, width=width, height=height)
-    if kind not in ("",):
-        raise CameraError(f"camera {name}: unknown type {kind!r}")
-    if not device:
-        found = discover_cameras()
-        device = found[0] if found else ""
-    if not device:
-        return FakeCamera(name=name)
-    return V4l2Camera(device=device, name=name, width=width, height=height)

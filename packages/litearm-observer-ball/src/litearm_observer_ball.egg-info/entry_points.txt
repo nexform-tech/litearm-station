@@ -1,3 +1,0 @@
-[litearm_station.observations]
-ball = litearm_observer_ball:create
-litearm-ball-tracker = litearm_observer_ball:create

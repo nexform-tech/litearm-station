@@ -70,7 +70,7 @@ def make_cfg(tmp: str, driver_mode: str = "fake") -> StationConfig:
     cfg.robot.id = "dev_1"
     cfg.robot.serial = "LA4-A-001"
     cfg.robot.name = "Test Arm"
-    cfg.robot.embodiment = "litearm-pingpong"
+    cfg.robot.embodiment = "litearm"
     cfg.arms["follower_l"] = ArmConfig(
         port="/dev/ttyACM0", home=[0.1, -0.2, 0.3, 0.0, 0.2, -0.1, 0.0]
     )
@@ -80,8 +80,6 @@ def make_cfg(tmp: str, driver_mode: str = "fake") -> StationConfig:
     cfg.station.heartbeat_interval_s = 0.05
     cfg.station.lease_ttl_s = 0.2
     cfg.station.heartbeat_timeout_s = 0.3
-    cfg.station.bounce_span = [0.10, 0.20, 0.16, 0.15, 0.10, 0.10, 0.16]
-    cfg.station.ready_center = [0.44, 0.0, 0.36]
     cfg.station.safe_stop = "home"
     return cfg
 
@@ -226,7 +224,7 @@ class RunnerTest(unittest.TestCase):
         result = run_robot_run(
             self.cfg,
             self.creds,
-            "bounce",
+            "demo",
             max_s=0.3,
             client=client,
             driver=driver,

@@ -180,12 +180,12 @@ class PolicyRegistryTest(unittest.TestCase):
     def test_joint_selection_resolves_generic_adapter(self) -> None:
         registry = default_policy_registry()
         resolved = registry.resolve(
-            PolicySelection(checkpoint="local/model", action_space="joint"), "litearm-pingpong"
+            PolicySelection(checkpoint="local/model", action_space="joint"), "litearm"
         )
         self.assertEqual(resolved.adapter.name, "generic-joint")
         self.assertEqual(resolved.action_space, "joint")
         resolved_none = registry.resolve(
-            PolicySelection(checkpoint="local/model", action_space=None), "litearm-pingpong"
+            PolicySelection(checkpoint="local/model", action_space=None), "litearm"
         )
         self.assertEqual(resolved_none.action_space, "joint")
 
@@ -194,7 +194,7 @@ class PolicyRegistryTest(unittest.TestCase):
         with self.assertRaises(PolicyCompatibilityError) as raised:
             registry.resolve(
                 PolicySelection(checkpoint="local/model", action_space="cartesian"),
-                "litearm-pingpong",
+                "litearm",
             )
         self.assertIn("invalid action_space", str(raised.exception))
 
@@ -203,7 +203,7 @@ class PolicyRegistryTest(unittest.TestCase):
         with self.assertRaises(PolicyCompatibilityError) as raised:
             registry.resolve(
                 PolicySelection(checkpoint="local/model", action_space="eef"),
-                "litearm-pingpong",
+                "litearm",
             )
         self.assertIn("eef", str(raised.exception))
         self.assertIn("refusing to guess", str(raised.exception))
@@ -228,7 +228,7 @@ class PolicyRegistryTest(unittest.TestCase):
 
         class EefAdapter:
             name = "fake-eef"
-            embodiments = ("litearm-pingpong",)
+            embodiments = ("litearm",)
             action_spaces = ("eef",)
 
             def supports_embodiment(self, embodiment: str) -> bool:
@@ -238,7 +238,7 @@ class PolicyRegistryTest(unittest.TestCase):
                 return EefPolicy()
 
         cfg = StationConfig()
-        cfg.robot.embodiment = "litearm-pingpong"
+        cfg.robot.embodiment = "litearm"
         cfg.policy.backend = "platform"
         creds = Credentials(api_key="lta_key")
         selection = PolicySelection(checkpoint="public/eef-model", action_space="eef")
@@ -247,7 +247,7 @@ class PolicyRegistryTest(unittest.TestCase):
         with self.assertRaises(PolicyCompatibilityError) as raised:
             open_policy_from_registry(
                 without_mapper, selection, cfg=cfg, creds=creds,
-                ready=READY, ready_center=CENTER, settings=object(),
+                ready=READY, settings=object(),
             )
         self.assertIn("explicit", str(raised.exception))
 
@@ -258,33 +258,15 @@ class PolicyRegistryTest(unittest.TestCase):
             seen.append(np.asarray(raw))
             return np.full(7, 0.25)
 
-        registry.register_eef_mapper("litearm-pingpong", mapper)
+        registry.register_eef_mapper("litearm", mapper)
         policy = open_policy_from_registry(
             registry, selection, cfg=cfg, creds=creds,
-            ready=READY, ready_center=CENTER, settings=object(),
+            ready=READY, settings=object(),
         )
         self.assertIsInstance(policy, MappedActionPolicy)
         out = policy(np.zeros(27))
         np.testing.assert_allclose(out, np.full(7, 0.25))
         self.assertEqual(seen[0].shape, (6,))
-
-    def test_create_policy_local_rejects_switch_and_eef(self) -> None:
-        cfg = StationConfig()
-        cfg.policy.backend = "local"
-        cfg.policy.checkpoint = "local/configured"
-        cfg.policy.npz_path = "/tmp/nonexistent.npz"
-        creds = Credentials()
-        with self.assertRaises(PolicyCompatibilityError):
-            create_policy(
-                cfg, creds, READY, CENTER,
-                PolicySelection(checkpoint="local/other", action_space="joint"),
-            )
-        with self.assertRaises(PolicyCompatibilityError):
-            create_policy(
-                cfg, creds, READY, CENTER,
-                PolicySelection(checkpoint="local/configured", action_space="eef"),
-            )
-
 
 class FakeLiveClient:
     def __init__(self) -> None:
@@ -342,15 +324,13 @@ class ServiceSwitchTest(unittest.TestCase):
         cfg = StationConfig()
         cfg.robot.id = "dev_1"
         cfg.robot.serial = "LA4-A-001"
-        cfg.robot.embodiment = "litearm-pingpong"
+        cfg.robot.embodiment = "litearm"
         cfg.driver.mode = "fake"
         cfg.arms["follower_l"] = ArmConfig(port="/dev/ttyACM0", home=READY.tolist())
         cfg.station.max_speed = 0.5
         cfg.station.heartbeat_interval_s = 0.05
         cfg.station.lease_ttl_s = 0.2
         cfg.station.heartbeat_timeout_s = 0.3
-        cfg.station.bounce_span = SPAN.tolist()
-        cfg.station.ready_center = CENTER.tolist()
         cfg.policy.checkpoint = "local/default-model"
         cfg.live.model = "local/default-model"
         cfg.live.model_fixed = False

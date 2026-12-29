@@ -4,15 +4,14 @@ The controller operates on an **actuator target vector** in ``actuation_spec``
 order (joints + optional grippers).  It runs one fixed pipeline per tick:
 
 1. current actuator state (``pos``/``vel`` in actuator-spec order);
-2. observation pipeline (core body parts + provider plugins + adapter parts);
-3. policy call over the contract session -> contract action row/chunk;
-4. action adapter translation -> absolute actuator target vector;
-5. generic safety (hard actuator limits, rate limit, optional EMA, chunk
+2. state part resolution (core body parts + driver local state parts);
+3. policy call over the contract session -> actuator target row/chunk;
+4. generic safety (hard actuator limits, rate limit, optional EMA, chunk
    starvation policy);
-6. ``driver.write_actuation(target)``.
+5. ``driver.write_actuation(target)``.
 
-No task or model semantics live here; those belong to action-adapter and
-observation-provider plugins.
+No task or model semantics live here; model-side action post-processing is done
+by the model service.
 """
 
 from __future__ import annotations
@@ -24,11 +23,10 @@ from typing import Any, Callable
 
 import numpy as np
 
-from ..actions import AbsoluteActuationAdapter, ActionAdapter, ActionAdapterError
-from ..observations import ObservationPipeline, ObservationUnavailable
 from ..policy_client import PolicyFatal, PolicyUnavailable
 from .chunks import ChunkConfig, ChunkPlayer
 from .safety import SafetyError, clamp_target, slew_limit
+from .state import StateResolver, StateUnavailable
 from .tasks import EmbodimentTask, Task, make_task, map_action_row, normalize_action_schema, parse_state_spans
 
 
@@ -45,8 +43,7 @@ class StationState(str, enum.Enum):
 class ControlConfig:
     control_hz: float = 50.0
     max_speed: float = 1.0
-    # Generic optional low-pass filter (1.0 = no smoothing).  Task-specific
-    # scaling/EMA windows belong to action adapters.
+    # Generic optional low-pass filter (1.0 = no smoothing).
     ema_alpha: float = 1.0
     watchdog_timeout_s: float = 0.5
     safe_stop: str = "home"
@@ -85,14 +82,12 @@ class StationController:
         clock: Callable[[], float] = time.monotonic,
         dry_run: bool = False,
         task: Task | None = None,
-        action_adapter: ActionAdapter | None = None,
-        observation_pipeline: ObservationPipeline | None = None,
+        state_resolver: StateResolver | None = None,
         actuation_spec=None,
         action_schema: dict | None = None,
         action_space: str = "joint",
         eef_mapper: Callable | None = None,
         action_dim: int | None = None,
-        ready_center: np.ndarray | None = None,  # deprecated; observation providers own this
     ) -> None:
         if actuation_spec is None:
             if not hasattr(driver, "actuation_spec"):
@@ -133,8 +128,6 @@ class StationController:
         self.task = task or make_task(
             None,
             joint_count=self.joint_count,
-            ready=self.ready,
-            ready_center=ready_center,
             action_width=self.action_dim,
         )
         if self.task.action_dim != self.action_dim:
@@ -144,16 +137,9 @@ class StationController:
         self.action_schema = normalize_action_schema(action_schema)
         self.action_space = action_space or "joint"
         self.eef_mapper = eef_mapper
-        self.observation_pipeline = observation_pipeline or ObservationPipeline(
-            actuation=self.actuation, action_width=self.action_dim
+        self.state_resolver = state_resolver or StateResolver(
+            driver, actuation=self.actuation, clock=clock
         )
-        if action_adapter is None:
-            adapter = AbsoluteActuationAdapter()
-            adapter.configure(
-                model=None, actuation=self.actuation, config={"ready": self.ready.tolist()}
-            )
-            action_adapter = adapter
-        self.action_adapter: ActionAdapter = action_adapter
         self.ema_alpha = float(cfg.ema_alpha)
         if not 0 < self.ema_alpha <= 1.0:
             raise SafetyError(f"ema_alpha must be in (0, 1], got {self.ema_alpha}")
@@ -191,9 +177,6 @@ class StationController:
         self._filtered_target = self.ready.copy()
         self.target = self.ready.copy()
         self.last_contract_action[:] = 0.0
-        reset = getattr(self.action_adapter, "reset", None)
-        if callable(reset):
-            reset()
 
     def _adopt_policy_task(self, policy: Any) -> None:
         """Uses the model's ``embodiment_config`` state parts for observation assembly."""
@@ -209,14 +192,8 @@ class StationController:
         self.policy = policy
         self._adopt_policy_task(policy)
 
-    def set_action_adapter(self, adapter: ActionAdapter) -> None:
-        self.action_adapter = adapter
-        reset = getattr(adapter, "reset", None)
-        if callable(reset):
-            reset()
-
-    def set_observation_pipeline(self, pipeline: ObservationPipeline) -> None:
-        self.observation_pipeline = pipeline
+    def set_state_resolver(self, resolver: StateResolver) -> None:
+        self.state_resolver = resolver
 
     def start(self) -> None:
         if self.dry_run:
@@ -344,9 +321,6 @@ class StationController:
         self._filtered_target = self.ready.copy()
         self.chunk_player.reset()
         self.last_contract_action[:] = 0.0
-        reset = getattr(self.action_adapter, "reset", None)
-        if callable(reset):
-            reset()
         self.state = StationState.IDLE
         self.reason = "home"
 
@@ -355,9 +329,6 @@ class StationController:
         self.target = self.ready.copy()
         self.chunk_player.reset()
         self.last_contract_action[:] = 0.0
-        reset = getattr(self.action_adapter, "reset", None)
-        if callable(reset):
-            reset()
         self.state = StationState.IDLE
         self.reason = "reset"
 
@@ -412,20 +383,11 @@ class StationController:
             raise PolicyFatal(
                 f"invalid contract action: shape={row.shape}, expected ({self.action_dim},)"
             )
-        try:
-            raw_target = self.action_adapter.to_target(
-                row, obs=dict(obs_values or {}), now=now
-            )
-        except ActionAdapterError as exc:
-            raise PolicyFatal(f"action adapter error: {exc}") from exc
-        except SafetyError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            raise PolicyFatal(f"action adapter failed: {type(exc).__name__}: {exc}") from exc
-        target = np.asarray(raw_target, dtype=np.float64).reshape(-1)
+        _ = obs_values
+        target = row.copy()
         if target.shape != (self.actuator_count,) or not np.isfinite(target).all():
             raise PolicyFatal(
-                f"action adapter returned invalid target: shape={target.shape}, "
+                f"policy returned invalid target: shape={target.shape}, "
                 f"expected ({self.actuator_count},)"
             )
         self.last_contract_action = row.copy()
@@ -463,9 +425,6 @@ class StationController:
         self.target = self.ready.copy()
         self._filtered_target = self.ready.copy()
         self.last_contract_action[:] = 0.0
-        reset = getattr(self.action_adapter, "reset", None)
-        if callable(reset):
-            reset()
         self.last_tick = now
         self.last_command = now
         return StepResult(
@@ -484,42 +443,19 @@ class StationController:
             if hasattr(self.task, "required_parts")
             else {name: 0 for name in self.task.required_state_parts()}
         )
-        adapter_extra: dict[str, Any] = {}
-        hook = getattr(self.action_adapter, "observation_parts", None)
-        if callable(hook):
-            try:
-                adapter_extra = dict(
-                    hook(
-                        obs_contract={
-                            "last_action": self.last_contract_action.copy(),
-                            "pos": pos,
-                            "vel": vel,
-                            "now": now,
-                        },
-                        now=now,
-                    )
-                    or {}
-                )
-            except Exception as exc:  # noqa: BLE001
-                raise SafetyError(f"action adapter observation_parts failed: {exc}") from exc
-        extra = dict(adapter_extra)
-        if observations:
-            extra.update(observations)
-        samples = self.observation_pipeline.read(
+        values = self.state_resolver.read(
             required,
             now=now,
             pos=pos,
             vel=vel,
-            last_action=self.last_contract_action,
-            extra=extra,
+            observations=observations,
         )
-        values = {name: sample.value.copy() for name, sample in samples.items()}
         obs = self.task.build_obs(observations=values)
         if obs is None:
             missing = sorted(
                 name for name, width in required.items() if name not in values
             )
-            raise ObservationUnavailable(missing or sorted(required))
+            raise StateUnavailable(missing or sorted(required))
         return obs, values
 
     def tick(
@@ -574,7 +510,7 @@ class StationController:
 
         try:
             obs, obs_values = self._read_observation(pos_arr, vel_arr, now, observations)
-        except ObservationUnavailable as exc:
+        except StateUnavailable as exc:
             if self.chunk_player.active():
                 sample = self.chunk_player.sample(now)
                 if not sample.expired:
@@ -757,7 +693,6 @@ class StationController:
             "observation_dim": self.task.observation_dim,
             "action_dim": self.action_dim,
             "actuators": self.actuator_count,
-            "action_adapter": getattr(self.action_adapter, "name", type(self.action_adapter).__name__),
             "chunks": {
                 "received": self.chunk_player.chunks_received,
                 "expired": self.chunk_player.chunks_expired,

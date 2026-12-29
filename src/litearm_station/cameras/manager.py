@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from typing import Any, Callable, Mapping, Sequence
 
 from ..config import video_role_map
-from .base import CameraError, create_camera
+from .registry import create_camera
 
 
 class CameraManager:
@@ -99,9 +99,7 @@ class CameraManager:
                 return self._camera_factory(name, cam_cfg, driver=self.driver)
             except TypeError:
                 return self._camera_factory(name, cam_cfg)
-        if (getattr(cam_cfg, "type", "") or "") == "mujoco":
-            return create_camera(name, cam_cfg, driver=self.driver)
-        return create_camera(name, cam_cfg)
+        return create_camera(name, cam_cfg, driver=self.driver)
 
     def acquire(self, name: str) -> Any:
         """Opens (if needed) and holds a reference to camera ``name``."""

@@ -1,8 +1,0 @@
-pyproject.toml
-src/litearm_driver_litearm/__init__.py
-src/litearm_driver_litearm.egg-info/PKG-INFO
-src/litearm_driver_litearm.egg-info/SOURCES.txt
-src/litearm_driver_litearm.egg-info/dependency_links.txt
-src/litearm_driver_litearm.egg-info/entry_points.txt
-src/litearm_driver_litearm.egg-info/requires.txt
-src/litearm_driver_litearm.egg-info/top_level.txt

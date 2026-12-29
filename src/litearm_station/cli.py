@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Sequence
 
 from .config import (
-    VALID_DRIVER_MODES,
     ConfigError,
     Credentials,
     apply_credentials_to_env,
@@ -91,8 +90,7 @@ def _setup(sub) -> None:
     p.add_argument("--port", help="Arm serial port (e.g. /dev/ttyACM0)")
     p.add_argument("--embodiment", help="Embodiment id")
     p.add_argument("--checkpoint", help="Inference checkpoint id")
-    p.add_argument("--driver-mode", choices=list(VALID_DRIVER_MODES))
-    p.add_argument("--project-dir", help="Path to litearm-pingpong project")
+    p.add_argument("--driver-mode", help="Override driver.mode (e.g. real/fake)")
     p.add_argument("--camera", action="append", help="Camera as NAME=DEVICE; repeatable")
     p.add_argument("--dry-run", action="store_true", help="Run the read-only joint dry-run step")
     p.add_argument("--dry-run-s", type=float, default=0.5)
@@ -112,6 +110,7 @@ def _devices(sub) -> None:
 def _doctor(sub) -> None:
     p = sub.add_parser("doctor", help="Check key, platform, hardware, policy endpoint, RTT")
     p.add_argument("--skip-policy", action="store_true")
+    p.add_argument("--plugins", action="store_true", help="Show discovered driver/camera plugins")
     p.add_argument("--model", default="", help="Check a model's embodiment_config against this station")
 
 
@@ -124,7 +123,7 @@ def _robot(sub) -> None:
     run.add_argument("--dry-run", action="store_true", help="Read joints only, never drive motors")
     run.add_argument("--duration-s", type=float, default=2.0, help="Dry-run duration (seconds)")
     run.add_argument("--max-s", type=float, default=10.0, help="Max task duration (<=0 unlimited)")
-    run.add_argument("--policy-backend", choices=["platform", "local"])
+    run.add_argument("--policy-backend", choices=["platform"])
     run.add_argument("--checkpoint", help="Checkpoint to run (default: policy.checkpoint)")
     run.add_argument("--action-space", choices=["joint", "eef"], help="Model action space")
     run.add_argument("--log-interval-s", type=float, default=5.0)
@@ -134,7 +133,7 @@ def _robot(sub) -> None:
     up.add_argument("--duration-s", type=float, default=None)
     up.add_argument("--no-stdin", action="store_true", help="Do not read start/stop commands from stdin")
     up.add_argument("--log-interval-s", type=float, default=5.0)
-    up.add_argument("--driver-mode", choices=list(VALID_DRIVER_MODES), help="Override driver.mode")
+    up.add_argument("--driver-mode", help="Override driver.mode (e.g. real/fake)")
     live_group = up.add_mutually_exclusive_group()
     live_group.add_argument("--live", dest="live", action="store_true", default=None,
                             help="Force Live View on (default: live.enabled in station.yaml)")
@@ -274,7 +273,7 @@ def _cmd_setup(args) -> int:
             hint = ", ".join(ports) if ports else "none discovered"
             args.port = _prompt(f"Arm serial port ({hint})", cfg.arms and next(iter(cfg.arms.values())).port or (ports[0] if ports else ""))
         if not args.driver_mode:
-            args.driver_mode = _prompt("Driver mode (real/mujoco/fake)", cfg.driver.mode)
+            args.driver_mode = _prompt("Driver mode (real/fake)", cfg.driver.mode)
         args.dry_run = True
     if args.api_key or args.api_url or args.gateway_url or args.data_url:
         creds = Credentials(
@@ -304,7 +303,6 @@ def _cmd_setup(args) -> int:
         embodiment=args.embodiment,
         checkpoint=args.checkpoint,
         driver_mode=args.driver_mode,
-        project_dir=args.project_dir,
         camera_specs=args.camera,
         dry_run=args.dry_run,
         dry_run_s=args.dry_run_s,
@@ -354,7 +352,9 @@ def _cmd_doctor(args) -> int:
     from .doctor import run_doctor
 
     creds, cfg, _, _ = _load(args)
-    return run_doctor(cfg, creds, skip_policy=args.skip_policy, model=(args.model or None))
+    return run_doctor(
+        cfg, creds, skip_policy=args.skip_policy, model=(args.model or None), plugins=bool(args.plugins)
+    )
 
 
 # -- robot -------------------------------------------------------------------------
@@ -458,7 +458,7 @@ def _cmd_robot_report(args, cfg, creds) -> int:
     _, arm = cfg.primary_arm()
     line(bool(arm.home), "home pose", f"{len(arm.home)} joints")
     line(len(cfg.cameras) > 0, "cameras config", f"{list(cfg.cameras.keys()) or 'none'}")
-    if plugin == "litearm" and cfg.driver.mode != "mujoco":
+    if plugin == "litearm":
         ports = discover_serial_ports()
         line(bool(ports or arm.port), "serial port", arm.port or (", ".join(ports) if ports else "none found"))
     if cfg.live.enabled:

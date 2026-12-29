@@ -1,8 +1,7 @@
 """Observation assembly driven by model contracts (``embodiment_config``).
 
 ``EmbodimentTask`` builds the flat state vector in the order of the model's
-``embodiment_config.state`` spans from a mapping of state part values supplied
-by :class:`litearm_station.observations.ObservationPipeline`.  Nothing here
+``embodiment_config.state`` spans from resolved state-part values.  Nothing here
 knows a specific task or robot.
 """
 
@@ -14,7 +13,7 @@ import numpy as np
 
 from .safety import SafetyError
 
-DEFAULT_GENERIC_PARTS = ("joint_pos", "joint_vel", "last_action")
+DEFAULT_GENERIC_PARTS = ("joint_pos", "joint_vel")
 
 # Core state part names (kept here for callers that inspect task requirements).
 _CORE_STATE_PARTS = {
@@ -22,7 +21,6 @@ _CORE_STATE_PARTS = {
     "joint_pos": "q",
     "arm_dq": "dq",
     "joint_vel": "dq",
-    "last_action": "last_action",
 }
 
 
@@ -132,7 +130,6 @@ class EmbodimentTask(Task):
         observations: Mapping[str, Any] | None,
         q: np.ndarray | None,
         dq: np.ndarray | None,
-        last_raw: np.ndarray | None,
     ) -> np.ndarray | None:
         value: Any = None
         if observations is not None and name in observations:
@@ -143,8 +140,6 @@ class EmbodimentTask(Task):
                 value = q
             elif source == "dq":
                 value = dq
-            elif source == "last_action":
-                value = last_raw
         if value is None:
             return None
         arr = np.asarray(value, dtype=np.float64).reshape(-1)
@@ -161,14 +156,10 @@ class EmbodimentTask(Task):
         q: np.ndarray | None = None,
         dq: np.ndarray | None = None,
         *,
-        ready: np.ndarray | None = None,
-        ready_center: np.ndarray | None = None,
-        last_raw: np.ndarray | None = None,
         observations: Mapping[str, Any] | None = None,
     ) -> np.ndarray | None:
         q_arr = None if q is None else np.asarray(q, dtype=np.float64).reshape(-1)
         dq_arr = None if dq is None else np.asarray(dq, dtype=np.float64).reshape(-1)
-        last_arr = None if last_raw is None else np.asarray(last_raw, dtype=np.float64).reshape(-1)
         segments: list[np.ndarray] = []
         for name, start, end in self.state_spans:
             width = end - start
@@ -178,7 +169,6 @@ class EmbodimentTask(Task):
                 observations=observations,
                 q=q_arr,
                 dq=dq_arr,
-                last_raw=last_arr,
             )
             if value is None:
                 return None
@@ -283,18 +273,13 @@ def legacy_embodiment_config(
                 name = item.get("name") if isinstance(item, Mapping) else item
                 if isinstance(name, str) and name:
                     parts.append(name)
-        elif observation_schema.get("type") == "bounce-27":  # legacy alias
-            parts = ["joint_pos", "joint_vel", "ball_pos", "ball_vel", "last_action"]
     if not parts:
-        parts = ["joint_pos", "joint_vel", "last_action"]
+        parts = ["joint_pos", "joint_vel"]
     widths = {
         "joint_pos": joints,
         "joint_vel": joints,
         "arm_q": joints,
         "arm_dq": joints,
-        "last_action": n,
-        "ball_pos": 3,
-        "ball_vel": 3,
     }
     state: dict[str, list[int]] = {}
     cursor = 0
@@ -323,8 +308,6 @@ def make_task(
     embodiment_id: str | None,
     *,
     joint_count: int,
-    ready: np.ndarray | None = None,
-    ready_center: np.ndarray | None = None,
     observation_schema: Mapping[str, Any] | None = None,
     action_schema: Mapping[str, Any] | None = None,
     embodiment_config: Mapping[str, Any] | None = None,

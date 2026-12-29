@@ -165,7 +165,6 @@ class ContractSession:
         self,
         cfg: _settings.Settings,
         ready: np.ndarray,
-        ready_center: np.ndarray | None = None,
         *,
         embodiment_config: Mapping[str, Any] | None = None,
         observation_schema: Mapping[str, Any] | None = None,
@@ -180,9 +179,6 @@ class ContractSession:
     ) -> None:
         self.cfg = cfg
         self.ready = np.asarray(ready, dtype=np.float64).reshape(-1)
-        self.ready_center = (
-            np.asarray(ready_center if ready_center is not None else [0.0, 0.0, 0.0], dtype=np.float64).reshape(3)
-        )
         self._fallback_config = dict(embodiment_config) if isinstance(embodiment_config, Mapping) else None
         self._observation_schema = observation_schema
         self._action_schema = action_schema
@@ -323,10 +319,7 @@ class ContractSession:
         actual = getattr(model, "embodiment", None)
         if not actual:
             return
-        aliases = {"litearm": "litearm-pingpong", "litearm-pingpong": "litearm", "so101-sim": "so101"}
         if str(actual) == expected:
-            return
-        if aliases.get(str(actual)) == expected or aliases.get(expected) == str(actual):
             return
         raise PolicyFatal(
             f"model embodiment {actual!r} does not match device embodiment {expected!r}"

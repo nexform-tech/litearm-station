@@ -1,6 +1,15 @@
-"""Camera sources (V4L2/MuJoCo/fake) and the shared CameraManager."""
+"""Camera sources and registration (fake/v4l2 built-ins + plugin camera types)."""
 
-from .base import CameraError, CameraSource, create_camera
+from .base import CameraError, CameraSource, FakeCamera, V4l2Camera
 from .manager import CameraManager
+from .registry import available_camera_types, create_camera
 
-__all__ = ["CameraError", "CameraManager", "CameraSource", "create_camera"]
+__all__ = [
+    "CameraError",
+    "CameraManager",
+    "CameraSource",
+    "FakeCamera",
+    "V4l2Camera",
+    "available_camera_types",
+    "create_camera",
+]

@@ -26,7 +26,7 @@ __all__ = [
     "generic_embodiment",
     "get_embodiment",
     "SO101_JOINT_SPECS",
-    "litearm_pingpong_embodiment",
+    "litearm_embodiment",
     "so101_embodiment",
     "register_embodiment",
     "resolve_embodiment",
@@ -296,15 +296,15 @@ def _apply_runtime_limits(
     return tuple(out)
 
 
-def litearm_pingpong_embodiment(
+def litearm_embodiment(
     *,
     home: Sequence[float] | None = None,
     max_velocity: float | None = None,
 ) -> EmbodimentDescription:
-    """7-DOF LiteArm arm (legacy embodiment id ``litearm-pingpong``)."""
+    """7-DOF LiteArm arm (embodiment id ``litearm``)."""
     return EmbodimentDescription(
-        id="litearm-pingpong",
-        display_name="LiteArm 7-DOF ping-pong arm",
+        id="litearm",
+        display_name="LiteArm 7-DOF arm",
         joints=_apply_runtime_limits(LITEARM_JOINT_SPECS, max_velocity=max_velocity),
         grippers=(LITEARM_GRIPPER,),
         arm_count=1,
@@ -368,14 +368,12 @@ def generic_embodiment(
 _EMBODIMENTS: dict[str, EmbodimentDescription] = {
     "generic-7dof": generic_embodiment(),
     "fake-7dof": generic_embodiment("fake-7dof"),
-    "litearm-pingpong": litearm_pingpong_embodiment(),
+    "litearm": litearm_embodiment(),
     "so101": so101_embodiment(),
 }
 
 _ALIASES: dict[str, str] = {
-    "litearm": "litearm-pingpong",
     "fake": "fake-7dof",
-    "so101-sim": "so101",
 }
 
 
@@ -394,8 +392,8 @@ def register_embodiment(description: EmbodimentDescription) -> EmbodimentDescrip
 def unregister_embodiment(embodiment_id: str) -> None:
     """Removes a dynamically registered embodiment (built-ins can be restored)."""
     _EMBODIMENTS.pop(embodiment_id, None)
-    if embodiment_id == "litearm-pingpong":
-        _EMBODIMENTS["litearm-pingpong"] = litearm_pingpong_embodiment()
+    if embodiment_id == "litearm":
+        _EMBODIMENTS["litearm"] = litearm_embodiment()
     elif embodiment_id == "fake-7dof":
         _EMBODIMENTS["fake-7dof"] = generic_embodiment("fake-7dof")
     elif embodiment_id == "so101":
@@ -435,8 +433,8 @@ def resolve_embodiment(
             max_velocity=max_velocity,
         )
     canonical = _ALIASES.get(key, key)
-    if canonical == "litearm-pingpong":
-        return litearm_pingpong_embodiment(home=home, max_velocity=max_velocity)
+    if canonical == "litearm":
+        return litearm_embodiment(home=home, max_velocity=max_velocity)
     if canonical == "so101":
         return so101_embodiment(home=home, max_velocity=max_velocity)
     if canonical in _EMBODIMENTS:

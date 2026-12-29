@@ -24,7 +24,7 @@ STATION_VERSION = "0.1.0"
 # or through LITEARM_API_URL / LITEARM_GATEWAY_URL / LITEARM_DATA_URL.
 DEFAULT_PLATFORM_URL = "http://localhost:3000"
 DEFAULT_INFERENCE_URL = "http://127.0.0.1:8080"
-DEFAULT_CHECKPOINT = "local/litearm-pingpong-v3-7750"
+DEFAULT_CHECKPOINT = ""
 
 CREDENTIAL_KEYS = (
     "LITEARM_API_URL",
@@ -34,10 +34,8 @@ CREDENTIAL_KEYS = (
 )
 
 VALID_SAFE_STOP = ("home", "hold", "off")
-VALID_POLICY_BACKENDS = ("platform", "local")
-VALID_DRIVER_MODES = ("real", "mujoco", "fake")
+VALID_POLICY_BACKENDS = ("platform",)
 BUILTIN_DRIVER_PLUGINS = ("fake",)
-VALID_CAMERA_TYPES = ("", "v4l2", "fake", "mujoco")
 
 
 class ConfigError(Exception):
@@ -190,7 +188,7 @@ class RobotConfig:
     name: str = ""
     serial: str = ""
     model: str = ""
-    embodiment: str = "litearm-pingpong"
+    embodiment: str = "litearm"
     firmware_version: str = ""
     sdk_version: str = ""
 
@@ -205,15 +203,8 @@ class StationSettings:
     watchdog_timeout_s: float = 0.5
     safe_stop: str = "home"
     # Generic optional low-pass smoothing applied by the core safety path.
-    # 1.0 disables smoothing; task-specific normalization/EMA lives in action adapters.
+    # 1.0 disables smoothing.
     control_ema_alpha: float = 1.0
-    # -- legacy (migration period) fields; moved to action/observation plugin configs --
-    action_scale: float = 0.85
-    ema_alpha: float = 0.3
-    bounce_span: list[float] | None = None
-    ready_center: list[float] | None = None
-    ball_drop_height_m: float = 0.25
-    ball_drop_velocity: list[float] | None = None
 
 
 @dataclass
@@ -236,12 +227,12 @@ class CameraConfig:
     device: str = ""
     role: str = "overhead"
     # "" auto-detects from device (V4L2 when a device exists, else fake); explicit
-    # "v4l2", "fake" or "mujoco" selects a source.
+    # "v4l2"/"fake" select a built-in source; any other name resolves a driver
+    # plugin registered in the ``litearm_station.cameras`` entry-point group.
     type: str = ""
     width: int = 640
     height: int = 480
-    # MuJoCo source: render a named scene camera, or a free camera when lookat/distance/
-    # azimuth/elevation are all given.
+    # Optional plugin camera options (named scene camera or free-camera pose).
     scene_camera: str = ""
     lookat: list[float] | None = None
     distance: float | None = None
@@ -258,7 +249,6 @@ class PolicyConfig:
     timeout_ms: int = 2000
     deadline_ms: float = 20.0
     retries: int = 2
-    npz_path: str = ""
     # Optional model contracts used by the generic control loop (B14).  ``observation_schema``
     # describes the observation vector parts; ``action_schema`` declares action part widths.
     observation_schema: dict[str, Any] | None = None
@@ -275,9 +265,6 @@ class PolicyConfig:
     video_max_age_s: float = 0.3
     video_roles: dict[str, str] = field(default_factory=dict)
     require_video_roles: list[str] = field(default_factory=list)
-    # Action adapter selection/configuration (empty -> resolve from (embodiment, action_space)).
-    action_adapter: str = ""
-    action_adapter_config: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -301,37 +288,15 @@ class LiveConfig:
 
 
 @dataclass
-class ObservationConfig:
-    """Observation-provider plugin entry (``station.yaml`` ``observations.<name>``)."""
-
-    plugin: str = ""
-    config: dict[str, Any] = field(default_factory=dict)
-    enabled: bool = True
-
-
-# Alias kept for code/tests that use the plural container name.
-ObservationsConfig = ObservationConfig
-
-
-@dataclass
-class ActionConfig:
-    """Action-adapter plugin entry (``station.yaml`` ``actions.<name>``)."""
-
-    config: dict[str, Any] = field(default_factory=dict)
-    enabled: bool = True
-
-
-@dataclass
 class DriverConfig:
     backend: str = "litearm"
-    # Legacy selection: real | mujoco | fake.  Ignored when ``plugin`` is set.
+    # Legacy selection: real | fake (plugin-specific modes live in driver.config).
     mode: str = "real"
-    project_dir: str = ""
-    # MuJoCo: pace simulation to wall-clock time (needed for Live View).
+    # Simulation drivers may pace to wall-clock time (needed for Live View).
     realtime: bool = False
     # Driver plugin name: built-in ``fake`` or an installed ``litearm_station.drivers``
     # entry point (e.g. ``litearm`` from litearm-driver-litearm).  Empty keeps legacy
-    # mode selection (fake -> fake, real/mujoco -> litearm plugin).
+    # mode selection (fake -> fake, otherwise the litearm driver plugin).
     plugin: str = ""
     # Plugin-specific options; built-in drivers merge them over legacy fields.
     config: dict[str, Any] = field(default_factory=dict)
@@ -356,8 +321,6 @@ class StationConfig:
     policy: PolicyConfig = field(default_factory=PolicyConfig)
     live: LiveConfig = field(default_factory=LiveConfig)
     driver: DriverConfig = field(default_factory=DriverConfig)
-    observations: dict[str, ObservationConfig] = field(default_factory=dict)
-    actions: dict[str, ActionConfig] = field(default_factory=dict)
 
     def primary_arm(self) -> tuple[str, ArmConfig]:
         if not self.arms:
@@ -391,7 +354,7 @@ def config_from_dict(data: Any) -> StationConfig:
         raise ConfigError(f"station.yaml: unsupported version {version!r} (expected 1)")
     allowed = {
         "version", "platform", "robot", "station", "arms",
-        "cameras", "policy", "live", "driver", "observations", "actions",
+        "cameras", "policy", "live", "driver",
     }
     unknown = sorted(set(data.keys()) - allowed)
     if unknown:
@@ -413,22 +376,6 @@ def config_from_dict(data: Any) -> StationConfig:
         for name, value in cameras_raw.items()
     }
 
-    observations_raw = data.get("observations") or {}
-    if not isinstance(observations_raw, Mapping):
-        raise ConfigError("station.yaml: observations must be a mapping")
-    observations = {
-        str(name): _parse_observation_entry(name, value)
-        for name, value in observations_raw.items()
-    }
-
-    actions_raw = data.get("actions") or {}
-    if not isinstance(actions_raw, Mapping):
-        raise ConfigError("station.yaml: actions must be a mapping")
-    actions = {
-        str(name): _dataclass_from_mapping(ActionConfig, value, f"actions.{name}")
-        for name, value in actions_raw.items()
-    }
-
     cfg = StationConfig(
         version=1,
         platform=_dataclass_from_mapping(PlatformConfig, data.get("platform"), "platform"),
@@ -439,83 +386,9 @@ def config_from_dict(data: Any) -> StationConfig:
         policy=_dataclass_from_mapping(PolicyConfig, data.get("policy"), "policy"),
         live=_dataclass_from_mapping(LiveConfig, data.get("live"), "live"),
         driver=_dataclass_from_mapping(DriverConfig, data.get("driver"), "driver"),
-        observations=observations,
-        actions=actions,
     )
-    station_raw = data.get("station")
-    if isinstance(station_raw, Mapping):
-        legacy_keys = sorted(
-            set(station_raw.keys())
-            & {
-                "action_scale",
-                "ema_alpha",
-                "bounce_span",
-                "ready_center",
-                "ball_drop_height_m",
-                "ball_drop_velocity",
-            }
-        )
-        if legacy_keys:
-            try:
-                object.__setattr__(cfg.station, "_legacy_keys", legacy_keys)
-            except Exception:  # noqa: BLE001
-                pass
     validate_station_config(cfg)
     return cfg
-
-
-def migration_warnings(cfg: StationConfig) -> list[str]:
-    """Deprecation messages for legacy station fields migrated to plugins."""
-    st = cfg.station
-    keys = getattr(st, "_legacy_keys", None)
-    if keys is None:
-        keys = [
-            name
-            for name, condition in (
-                ("bounce_span", st.bounce_span is not None),
-                ("ready_center", st.ready_center is not None),
-                ("ball_drop_velocity", st.ball_drop_velocity is not None),
-                ("action_scale", abs(st.action_scale - 0.85) > 1e-12),
-                ("ema_alpha", abs(st.ema_alpha - 0.3) > 1e-12),
-            )
-            if condition
-        ]
-    out: list[str] = []
-    for key in keys:
-        if key in ("bounce_span", "action_scale", "ema_alpha"):
-            out.append(
-                f"station.{key} is deprecated; configure it in the action adapter plugin "
-                "config (actions.<adapter>.config) instead"
-            )
-        elif key in ("ball_drop_height_m", "ball_drop_velocity", "ready_center"):
-            out.append(
-                f"station.{key} is deprecated; configure it in the observation provider "
-                "plugin config (observations.<name>.config) instead"
-            )
-    return out
-
-
-def _parse_observation_entry(name: str, value: Any) -> ObservationConfig:
-    if isinstance(value, str):
-        return ObservationConfig(plugin=value)
-    if not isinstance(value, Mapping):
-        raise ConfigError(f"station.yaml: observations.{name} must be a mapping or plugin name")
-    allowed = {"plugin", "config", "enabled"}
-    unknown = sorted(set(value.keys()) - allowed)
-    if unknown:
-        raise ConfigError(
-            f"station.yaml: unknown key(s) in observations.{name}: {', '.join(unknown)}"
-        )
-    cfg = value.get("config") or {}
-    if not isinstance(cfg, Mapping):
-        raise ConfigError(f"station.yaml: observations.{name}.config must be a mapping")
-    enabled = value.get("enabled", True)
-    if not isinstance(enabled, bool):
-        raise ConfigError(f"station.yaml: observations.{name}.enabled must be a boolean")
-    plugin = value.get("plugin", "")
-    if not isinstance(plugin, str):
-        raise ConfigError(f"station.yaml: observations.{name}.plugin must be a string")
-    return ObservationConfig(plugin=plugin, config=dict(cfg), enabled=enabled)
 
 
 def validate_station_config(cfg: StationConfig) -> None:
@@ -524,22 +397,12 @@ def validate_station_config(cfg: StationConfig) -> None:
         raise ConfigError(f"station.control_hz must be in (0, 500], got {st.control_hz}")
     if not 0 < st.max_speed <= 1.0:
         raise ConfigError(f"station.max_speed must be in (0, 1.0] rad/s, got {st.max_speed}")
-    if not 0 < st.action_scale <= 1.0:
-        raise ConfigError(f"station.action_scale must be in (0, 1.0], got {st.action_scale}")
-    if not 0 < st.ema_alpha <= 1.0:
-        raise ConfigError(f"station.ema_alpha must be in (0, 1.0], got {st.ema_alpha}")
     if not 0 < st.control_ema_alpha <= 1.0:
         raise ConfigError(
             f"station.control_ema_alpha must be in (0, 1.0], got {st.control_ema_alpha}"
         )
     if st.safe_stop not in VALID_SAFE_STOP:
         raise ConfigError(f"station.safe_stop must be one of {VALID_SAFE_STOP}, got {st.safe_stop!r}")
-    if st.bounce_span is not None:
-        if len(st.bounce_span) != 7 or any(float(v) <= 0 for v in st.bounce_span):
-            raise ConfigError("station.bounce_span must be 7 positive numbers")
-    if st.ready_center is not None:
-        if len(st.ready_center) != 3 or not all(isinstance(v, (int, float)) for v in st.ready_center):
-            raise ConfigError("station.ready_center must be 3 numbers")
     if st.lease_ttl_s <= 0:
         raise ConfigError("station.lease_ttl_s must be > 0")
     if st.lease_ttl_s < st.heartbeat_interval_s * 2:
@@ -582,29 +445,6 @@ def validate_station_config(cfg: StationConfig) -> None:
     for role in cfg.policy.require_video_roles:
         if not isinstance(role, str) or not role:
             raise ConfigError("policy.require_video_roles must list non-empty role names")
-    if not isinstance(cfg.policy.action_adapter, str):
-        raise ConfigError("policy.action_adapter must be a string")
-    if not isinstance(cfg.policy.action_adapter_config, Mapping):
-        raise ConfigError("policy.action_adapter_config must be a mapping")
-    for section, entries in (("observations", cfg.observations), ("actions", cfg.actions)):
-        if not isinstance(entries, Mapping):
-            raise ConfigError(f"station.yaml: {section} must be a mapping")
-        for name, entry in entries.items():
-            if not isinstance(entry, (ObservationConfig, ActionConfig)):
-                raise ConfigError(f"station.yaml: {section}.{name} has an invalid entry")
-            if not isinstance(entry.config, Mapping):
-                raise ConfigError(f"station.yaml: {section}.{name}.config must be a mapping")
-            if not isinstance(entry.enabled, bool):
-                raise ConfigError(f"station.yaml: {section}.{name}.enabled must be a boolean")
-            if section == "observations" and not isinstance(entry.plugin, str):
-                raise ConfigError(f"station.yaml: observations.{name}.plugin must be a string")
-    if not isinstance(cfg.station.ball_drop_height_m, (int, float)) or cfg.station.ball_drop_height_m < 0:
-        raise ConfigError("station.ball_drop_height_m must be a non-negative number")
-    if cfg.station.ball_drop_velocity is not None:
-        if len(cfg.station.ball_drop_velocity) != 3 or not all(
-            isinstance(v, (int, float)) for v in cfg.station.ball_drop_velocity
-        ):
-            raise ConfigError("station.ball_drop_velocity must be 3 numbers")
     for name, arm in cfg.arms.items():
         if (
             not isinstance(arm.home, (list, tuple))
@@ -639,50 +479,21 @@ def validate_driver_config(driver: DriverConfig) -> None:
         raise ConfigError("driver.backend must be a non-empty string")
     if not isinstance(driver.mode, str):
         raise ConfigError("driver.mode must be a string")
-    if not isinstance(driver.project_dir, str):
-        raise ConfigError("driver.project_dir must be a string")
     if not isinstance(driver.realtime, bool):
         raise ConfigError("driver.realtime must be a boolean")
     if not isinstance(driver.plugin, str):
         raise ConfigError("driver.plugin must be a string")
     if not isinstance(driver.config, Mapping):
         raise ConfigError("driver.config must be a mapping")
-    plugin = driver.plugin.strip()
-    if not plugin:
-        # Legacy station.yaml: driver.mode is an enum.
-        if driver.mode not in VALID_DRIVER_MODES:
-            raise ConfigError(
-                f"driver.mode must be one of {VALID_DRIVER_MODES}, got {driver.mode!r}"
-            )
-        return
-    if plugin in ("litearm", "mujoco"):
-        default_mode = "mujoco" if plugin == "mujoco" else driver.mode
-        mode = driver.config.get("mode", default_mode)
-        if mode not in ("real", "mujoco"):
-            raise ConfigError(
-                f"driver.config.mode must be 'real' or 'mujoco' for plugin {plugin!r}, got {mode!r}"
-            )
 
 
 def validate_camera_config(cam: CameraConfig, label: str) -> None:
-    if cam.type not in VALID_CAMERA_TYPES:
-        raise ConfigError(f"{label}.type must be one of {VALID_CAMERA_TYPES}, got {cam.type!r}")
+    if not isinstance(cam.type, str):
+        raise ConfigError(f"{label}.type must be a string")
     if not isinstance(cam.width, int) or not 0 < cam.width <= 4096:
         raise ConfigError(f"{label}.width must be an integer in (0, 4096]")
     if not isinstance(cam.height, int) or not 0 < cam.height <= 4096:
         raise ConfigError(f"{label}.height must be an integer in (0, 4096]")
-    if cam.type == "mujoco" and not cam.scene_camera:
-        missing = [
-            field_name
-            for field_name in ("lookat", "distance", "azimuth", "elevation")
-            if getattr(cam, field_name) is None
-        ]
-        if missing:
-            raise ConfigError(
-                f"{label} (type=mujoco) needs scene_camera or a free camera: set {', '.join(missing)}"
-            )
-        if not isinstance(cam.lookat, (list, tuple)) or len(cam.lookat) != 3:
-            raise ConfigError(f"{label}.lookat must be 3 numbers")
     if cam.lookat is not None:
         if not isinstance(cam.lookat, (list, tuple)) or len(cam.lookat) != 3 or not all(
             isinstance(v, (int, float)) for v in cam.lookat
@@ -746,8 +557,6 @@ def config_to_dict(cfg: StationConfig) -> dict[str, Any]:
         "policy": _dump_dataclass(cfg.policy),
         "live": _dump_dataclass(cfg.live),
         "driver": _dump_dataclass(cfg.driver),
-        "observations": {name: _dump_dataclass(entry) for name, entry in cfg.observations.items()},
-        "actions": {name: _dump_dataclass(entry) for name, entry in cfg.actions.items()},
     }
 
 
@@ -794,7 +603,7 @@ def capabilities(cfg: StationConfig) -> dict[str, Any]:
     """Capability snapshot sent on register and heartbeat.
 
     Runtime-only entries (``actuators``, ``observation_parts``) are filled in by
-    the service once the driver and observation pipeline are open.
+    the service once the driver and state resolver are open.
     """
     cameras = list(cfg.cameras.keys())
     caps: dict[str, Any] = {
@@ -806,10 +615,6 @@ def capabilities(cfg: StationConfig) -> dict[str, Any]:
         "station_version": STATION_VERSION,
         "actuators": [],
         "observation_parts": {},
-        "observation_plugins": [
-            entry.plugin or name for name, entry in cfg.observations.items() if entry.enabled
-        ],
-        "action_adapter": cfg.policy.action_adapter or "",
         "video_roles": video_role_map(cfg),
         "camera_sources": {
             name: {

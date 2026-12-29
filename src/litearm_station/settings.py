@@ -1,7 +1,7 @@
 """Settings for the LiteArm upper-computer inference communication layer.
 
 Everything is read from environment variables (with loopback defaults for the local
-platform demo) so the same code works for MuJoCo simulation and, later, the real arm.
+platform demo) so the same code works across simulated and physical stations.
 The station config/credentials module maps ``LITEARM_*`` values onto these fields.
 
 Environment variables
@@ -13,7 +13,7 @@ DREAM_GATEWAY_URL / DREAM_API_URL / DREAM_DATA_URL
 DREAM_API_KEY (fallback: LITEARM_API_KEY)
     Platform API key (required for the platform backend).
 LITEARM_CHECKPOINT
-    Platform checkpoint id (default ``local/litearm-pingpong-v3-7750``).
+    Platform checkpoint id (default empty; set explicitly or in station.yaml).
 LITEARM_POLICY_TIMEOUT_MS
     Per-request timeout passed to the client (default 2000 ms).
 LITEARM_POLICY_RETRIES
@@ -22,8 +22,7 @@ LITEARM_DEADLINE_MS
     RTT budget used for deadline-miss accounting (default 20 ms).
 LITEARM_DREAM_CLIENT_PATH
     Optional site-packages directory that holds the ``dream`` package when it is not
-    installed in the current interpreter. When unset, nearby inference virtualenvs
-    are searched relative to this package and the working directory.
+    installed in the current interpreter.
 """
 
 from __future__ import annotations
@@ -34,7 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 DEFAULT_URL = "http://127.0.0.1:8080"
-DEFAULT_CHECKPOINT = "local/litearm-pingpong-v3-7750"
+DEFAULT_CHECKPOINT = ""
 
 _PROXY_VARS = (
     "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
@@ -74,45 +73,13 @@ def clear_proxies() -> None:
 
 
 def _site_packages_candidates() -> list[Path]:
-    """Locate site-packages directories that may contain the ``dream`` package.
-
-    No absolute user/project paths are hard-coded: callers can set
-    ``LITEARM_DREAM_CLIENT_PATH`` or ``LITEARM_REPO_ROOT``; otherwise the usual
-    repository layout is discovered relative to this file and the working directory.
-    """
-    candidates: list[Path] = []
+    """Optional explicit site-packages path for an externally installed dreamlabs-client."""
     explicit = os.environ.get("LITEARM_DREAM_CLIENT_PATH", "").strip()
-    if explicit:
-        candidates.append(Path(explicit).expanduser())
-
-    roots: list[Path] = []
-    repo_root = os.environ.get("LITEARM_REPO_ROOT", "").strip()
-    if repo_root:
-        roots.append(Path(repo_root).expanduser())
-    here = Path(__file__).resolve()
-    roots.extend(here.parents)
-    roots.append(Path.cwd())
-    roots.append(Path.cwd().parent)
-
-    seen: set[Path] = set()
-    for root in roots:
-        for base in (root, root / "nexform-embodied-platform"):
-            venv = base / "inference" / ".venv" / "lib"
-            if not venv.is_dir():
-                continue
-            for site in sorted(venv.glob("python*/site-packages")):
-                if site not in seen:
-                    seen.add(site)
-                    candidates.append(site)
-    return candidates
+    return [Path(explicit).expanduser()] if explicit else []
 
 
 def ensure_dream_importable() -> None:
-    """Make ``dream`` (dreamlabs-client) importable without reinstalling it.
-
-    dreamlabs-client is pure Python (stdlib + numpy), so appending the inference
-    venv's site-packages to ``sys.path`` does not shadow the interpreter's numpy.
-    """
+    """Make ``dream`` (dreamlabs-client) importable when installed or explicitly pointed at."""
     try:
         import dream  # noqa: F401
         return

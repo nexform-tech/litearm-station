@@ -1,0 +1,19 @@
+# Build / packaging
+build/
+dist/
+*.whl
+*.egg-info/
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+.venv-*/
+
+# Local runtime / secrets
+*.log
+.env
+.env.local

@@ -4,10 +4,8 @@ import unittest
 
 import numpy as np
 
-from litearm_station.actions import AbsoluteActuationAdapter
 from litearm_station.drivers.base import ActuatorSpec, ArmDriver, DriverError, RobotDriver
 from litearm_station.drivers.fake import FakeArmDriver
-from litearm_station.observations import ObservationPipeline
 from litearm_station.station.controller import ControlConfig, StationController, StationState
 from litearm_station.station.tasks import EmbodimentTask
 
@@ -103,13 +101,8 @@ class ControllerActuationTest(unittest.TestCase):
         ready = np.r_[np.zeros(7), 0.0]
         task = EmbodimentTask(
             8,
-            [("arm_q", 0, 7), ("arm_dq", 7, 14), ("gripper", 14, 15), ("last_action", 15, 23)],
+            [("arm_q", 0, 7), ("arm_dq", 7, 14), ("gripper", 14, 15)],
         )
-        pipeline = ObservationPipeline(
-            [], actuation=driver.actuation_spec(), action_width=8
-        )
-        adapter = AbsoluteActuationAdapter()
-        adapter.configure(model=None, actuation=driver.actuation_spec(), config={})
         ctrl = StationController(
             driver,
             ready,
@@ -117,8 +110,6 @@ class ControllerActuationTest(unittest.TestCase):
             policy=policy,
             clock=FakeClock(),
             task=task,
-            action_adapter=adapter,
-            observation_pipeline=pipeline,
             actuation_spec=driver.actuation_spec(),
             action_dim=8,
         )
