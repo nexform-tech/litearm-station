@@ -361,6 +361,7 @@ def _cmd_robot(args) -> int:
 
     apply_credentials_to_env(creds, cfg)
     if getattr(args, "driver_mode", None):
+        cfg.driver.plugin = ""
         cfg.driver.mode = args.driver_mode
     if args.robot_command == "run":
         if args.policy_backend:

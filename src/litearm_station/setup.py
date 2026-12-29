@@ -86,6 +86,7 @@ def build_setup_config(
         ),
         driver=replace(
             existing.driver,
+            plugin="" if driver_mode else existing.driver.plugin,
             mode=driver_mode or existing.driver.mode,
             project_dir=project_dir if project_dir is not None else existing.driver.project_dir,
         ),

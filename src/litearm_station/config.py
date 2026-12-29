@@ -36,6 +36,7 @@ CREDENTIAL_KEYS = (
 VALID_SAFE_STOP = ("home", "hold", "off")
 VALID_POLICY_BACKENDS = ("platform", "local")
 VALID_DRIVER_MODES = ("real", "mujoco", "fake")
+BUILTIN_DRIVER_PLUGINS = ("fake", "litearm", "mujoco")
 VALID_CAMERA_TYPES = ("", "v4l2", "fake", "mujoco")
 
 
@@ -276,10 +277,24 @@ class LiveConfig:
 @dataclass
 class DriverConfig:
     backend: str = "litearm"
-    mode: str = "real"  # real | mujoco | fake
+    # Legacy selection: real | mujoco | fake.  Ignored when ``plugin`` is set.
+    mode: str = "real"
     project_dir: str = ""
     # MuJoCo: pace simulation to wall-clock time (needed for Live View).
     realtime: bool = False
+    # Driver plugin name: a built-in (fake/litearm/mujoco) or an installed
+    # ``litearm_station.drivers`` entry point.  Empty keeps legacy mode selection.
+    plugin: str = ""
+    # Plugin-specific options; built-in drivers merge them over legacy fields.
+    config: dict[str, Any] = field(default_factory=dict)
+
+
+def resolve_driver_plugin(driver: DriverConfig) -> str:
+    """Effective driver plugin name (new ``plugin`` field or legacy ``mode``)."""
+    name = (driver.plugin or "").strip()
+    if name:
+        return name
+    return "fake" if driver.mode == "fake" else "litearm"
 
 
 @dataclass
@@ -405,11 +420,40 @@ def validate_station_config(cfg: StationConfig) -> None:
     for name, arm in cfg.arms.items():
         if len(arm.home) != 7 or not all(isinstance(v, (int, float)) for v in arm.home):
             raise ConfigError(f"arms.{name}.home must be 7 numbers")
-    if cfg.driver.mode not in VALID_DRIVER_MODES:
-        raise ConfigError(f"driver.mode must be one of {VALID_DRIVER_MODES}, got {cfg.driver.mode!r}")
+    validate_driver_config(cfg.driver)
     for name, cam in cfg.cameras.items():
         validate_camera_config(cam, f"cameras.{name}")
     validate_live_config(cfg)
+
+
+def validate_driver_config(driver: DriverConfig) -> None:
+    if not isinstance(driver.backend, str) or not driver.backend.strip():
+        raise ConfigError("driver.backend must be a non-empty string")
+    if not isinstance(driver.mode, str):
+        raise ConfigError("driver.mode must be a string")
+    if not isinstance(driver.project_dir, str):
+        raise ConfigError("driver.project_dir must be a string")
+    if not isinstance(driver.realtime, bool):
+        raise ConfigError("driver.realtime must be a boolean")
+    if not isinstance(driver.plugin, str):
+        raise ConfigError("driver.plugin must be a string")
+    if not isinstance(driver.config, Mapping):
+        raise ConfigError("driver.config must be a mapping")
+    plugin = driver.plugin.strip()
+    if not plugin:
+        # Legacy station.yaml: driver.mode is an enum.
+        if driver.mode not in VALID_DRIVER_MODES:
+            raise ConfigError(
+                f"driver.mode must be one of {VALID_DRIVER_MODES}, got {driver.mode!r}"
+            )
+        return
+    if plugin in ("litearm", "mujoco"):
+        default_mode = "mujoco" if plugin == "mujoco" else driver.mode
+        mode = driver.config.get("mode", default_mode)
+        if mode not in ("real", "mujoco"):
+            raise ConfigError(
+                f"driver.config.mode must be 'real' or 'mujoco' for plugin {plugin!r}, got {mode!r}"
+            )
 
 
 def validate_camera_config(cam: CameraConfig, label: str) -> None:
@@ -529,6 +573,7 @@ def capabilities(cfg: StationConfig) -> dict[str, Any]:
         "cameras": cameras,
         "driver": cfg.driver.backend,
         "driver_mode": cfg.driver.mode,
+        "driver_plugin": resolve_driver_plugin(cfg.driver),
         "station_version": STATION_VERSION,
     }
     if cfg.policy.checkpoint:

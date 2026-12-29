@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from ..embodiment import EmbodimentDescription, resolve_embodiment
 from .base import ArmDriver, DriverError
 
 NUM_JOINTS = 7
@@ -23,9 +24,11 @@ class FakeArmDriver(ArmDriver):
         control_dt: float = 0.02,
         ball_pos: np.ndarray | None = None,
         ball_vel: np.ndarray | None = None,
+        embodiment: str = "fake-7dof",
     ) -> None:
         self.max_joint_speed = float(max_joint_speed)
         self.read_only = bool(read_only)
+        self.embodiment = str(embodiment or "fake-7dof")
         self._q = np.zeros(NUM_JOINTS) if q0 is None else np.asarray(q0, dtype=float).copy()
         self._dq = np.zeros(NUM_JOINTS)
         self._target = self._q.copy()
@@ -37,6 +40,14 @@ class FakeArmDriver(ArmDriver):
         self._fault: str | None = None
         self._ball_pos = None if ball_pos is None else np.asarray(ball_pos, dtype=float)
         self._ball_vel = np.zeros(3) if ball_vel is None else np.asarray(ball_vel, dtype=float)
+
+    def describe(self) -> EmbodimentDescription:
+        return resolve_embodiment(
+            self.embodiment,
+            joint_count=NUM_JOINTS,
+            home=self._q,
+            max_velocity=self.max_joint_speed,
+        )
 
     def open(self) -> None:
         self._opened = True

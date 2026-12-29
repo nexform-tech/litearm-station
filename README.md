@@ -90,6 +90,36 @@ litearm robot up --no-live                                 # 强制关闭 Live V
 环境检查（P0）：一次性回环验证与 MuJoCo 离屏渲染（无 `DISPLAY` 时默认 `MUJOCO_GL=egl`）
 记录见 `nexform-embodied-platform/docs/live-view.md`。
 
+### 驱动插件与本体描述（B13）
+
+`drivers/base.py` 提供通用 `RobotDriver` 接口（`open/close/state/command/tick/ramp_to/torque_off/estop`），
+`ArmDriver` 作为兼容旧 7 自由度驱动的基类保留原有语义。每个驱动通过 `describe()` 返回
+`embodiment.EmbodimentDescription`，`capabilities()` 返回可序列化的能力快照（关节数、限位、夹爪、
+臂数/是否双臂、是否有移动底盘、支持的 `action_space`、相机角色、home 等）。
+本批只定义本体描述并使用内置描述（`litearm-pingpong`/`litearm`、`fake-7dof`/`fake`、`generic-7dof`），
+控制环仍沿用现有 27 维观测，观测/动作映射在后续批次接入。
+
+`station.yaml` 的 `driver` 支持“插件名 + 配置”，旧配置（只有 `backend`/`mode`）继续兼容：
+
+```yaml
+driver:
+  plugin: litearm          # 内置：fake / litearm / mujoco（mujoco 等价于 litearm + mode=mujoco）
+  config:
+    mode: mujoco           # litearm 插件：real | mujoco；config 覆盖旧字段
+    realtime: true
+```
+
+- 未写 `plugin` 时按旧规则解析：`mode: fake` -> `fake`，`mode: real|mujoco` -> `litearm`；
+- 内置驱动仍可读取旧字段（`driver.mode`/`project_dir`/`realtime`、`arms.*`、`station.max_speed`），
+  `driver.config` 中的同名键优先；未知选项直接报 `DriverPluginError`；
+- 外部驱动以独立包安装，在 `litearm_station.drivers` entry point 组注册插件名，值为工厂
+  `factory(ctx: DriverContext) -> RobotDriver`（也支持直接注册 `RobotDriver` 子类并用 `driver.config` 实例化）。
+  `ctx.options` 为 `driver.config`，另带 `read_only`、`home`、`max_joint_speed`、`cfg`；
+  dry-run 要求插件返回 `read_only=True` 的驱动，否则拒绝创建；
+- 插件缺失/未安装依赖（`ImportError`/`ModuleNotFoundError`）、工厂异常、返回类型不符都会转成
+  `DriverPluginError` 并给出插件名与原因；内置插件名（`fake`/`litearm`/`mujoco`）不能被外部包覆盖。
+- 心跳/注册的 `capabilities` 新增 `driver_plugin` 字段；旧的 `driver`/`driver_mode` 字段保持不变。
+
 ### 策略切换状态机与安全（B12）
 
 Live View 选择新模型并 Start（`StationService.command("start", selection=...)`）时，控制环按以下状态机执行：

@@ -28,6 +28,7 @@ from ..config import (
     capabilities,
     config_from_dict,
     config_to_dict,
+    resolve_driver_plugin,
     save_credentials,
     save_station_config,
     validate_station_config,
@@ -171,7 +172,7 @@ def default_gui_policy_factory(
     registry: PolicyRegistry | None = None,
 ):
     """Fake driver + no inference credentials -> zero policy so the UI is usable offline."""
-    if cfg.driver.mode == "fake" and cfg.policy.backend == "platform" and not creds.api_key:
+    if resolve_driver_plugin(cfg.driver) == "fake" and cfg.policy.backend == "platform" and not creds.api_key:
         selected = selection_from_any(selection)
         fallback = (cfg.live.model or cfg.policy.checkpoint or "").strip()
         if selected is None or (
@@ -377,15 +378,15 @@ class StationService:
         apply_credentials_to_env(self.creds, self.cfg)
         device_id = self.cfg.robot.id
         if not device_id:
-            if self.local or self.cfg.driver.mode == "fake":
+            if self.local or resolve_driver_plugin(self.cfg.driver) == "fake":
                 device_id = "local"
             else:
                 raise RunnerError("robot.id is missing; run `litearm setup` to register the device first")
-        if not self.local and not self.dry_run and self.cfg.driver.mode != "fake":
+        if not self.local and not self.dry_run and resolve_driver_plugin(self.cfg.driver) != "fake":
             if not (self.creds.api_key and self.cfg.robot.id):
                 raise RunnerError(
                     "platform credentials/device registration required for the "
-                    f"{self.cfg.driver.mode!r} driver (login + setup, or pass --local)"
+                    f"{resolve_driver_plugin(self.cfg.driver)!r} driver (login + setup, or pass --local)"
                 )
         session_id = f"{self.session_prefix}-{uuid.uuid4().hex}"
         lock = LocalLock(device_id)
@@ -777,7 +778,7 @@ class StationService:
         link = self._link
         if link is not None and not link.connected:
             return "platform link is not connected; start refused"
-        if link is None and not self.local and self.cfg.driver.mode != "fake":
+        if link is None and not self.local and resolve_driver_plugin(self.cfg.driver) != "fake":
             return "platform lease required; start refused"
         return None
 
@@ -1071,7 +1072,7 @@ class StationService:
                 "lease_remaining_s": 0.0,
                 "heartbeat_rtt_ms": {"p50": 0.0, "p95": 0.0, "max": 0.0},
                 "last_error": self._platform_error,
-                "local": bool(self.local or (self.cfg.driver.mode == "fake" and not self.dry_run)),
+                "local": bool(self.local or (resolve_driver_plugin(self.cfg.driver) == "fake" and not self.dry_run)),
             }
 
         pol_stats = policy_summary(self._policy) or {}
@@ -1103,6 +1104,7 @@ class StationService:
                 "dry_run": self.dry_run,
                 "driver": {
                     "mode": self.cfg.driver.mode,
+                    "plugin": resolve_driver_plugin(self.cfg.driver),
                     "name": getattr(drv, "name", self.cfg.driver.mode) if drv is not None else self.cfg.driver.mode,
                     "fault": getattr(drv, "fault_reason", None) if drv is not None else None,
                     "read_only": bool(getattr(drv, "read_only", self.dry_run)) if drv is not None else self.dry_run,

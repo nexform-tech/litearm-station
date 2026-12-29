@@ -15,6 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ..embodiment import EmbodimentDescription, resolve_embodiment
 from .base import ArmDriver, DriverError
 
 
@@ -74,11 +75,13 @@ class LitearmArmDriver(ArmDriver):
         project_dir: str | Path | None = None,
         read_only: bool = False,
         realtime: bool = False,
+        embodiment: str = "litearm-pingpong",
     ) -> None:
         if mode not in ("real", "mujoco"):
             raise DriverError(f"unsupported litearm driver mode: {mode!r}")
         self.name = f"litearm:{mode}"
         self.mode = mode
+        self.embodiment = str(embodiment or "litearm-pingpong")
         self.port = port
         self.home = None if home is None else np.asarray(home, dtype=float)
         self.max_joint_speed = float(max_joint_speed)
@@ -96,6 +99,14 @@ class LitearmArmDriver(ArmDriver):
         self._opened = False
         self._started_at = time.monotonic()
         self._lock = threading.RLock()
+
+    def describe(self) -> EmbodimentDescription:
+        return resolve_embodiment(
+            self.embodiment,
+            joint_count=7,
+            home=self.home,
+            max_velocity=self.max_joint_speed,
+        )
 
     def _load(self):
         if self._mod is None:

@@ -118,6 +118,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     if args.fake_driver:
+        cfg.driver.plugin = ""
         cfg.driver.mode = "fake"
 
     service_holder: dict[str, StationService] = {}
