@@ -37,7 +37,7 @@ plugins.
 
 - Core code stays generic; hardware-specific behavior lives in `packages/` driver
   packages referenced by static registries.
-- Model weights and model configuration live in `model-bundles/` and `model-online`,
+- Model weights and model configuration live in `model-online/bundles/`,
   never in this repository.
 - The MuJoCo simulation driver package is kept only on local developer machines
   and is intentionally ignored by git.

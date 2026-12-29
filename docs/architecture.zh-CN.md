@@ -32,7 +32,7 @@ GUI daemon、设备注册、心跳与租约管理，并通过官方 `dreamlabs-c
 ## 边界
 
 - 核心代码保持通用；硬件相关行为位于 `packages/` 驱动包中，由静态注册表引用。
-- 模型权重与模型配置位于 `model-bundles/` 与 `model-online`，不进入本仓库。
+- 模型权重与模型配置位于 `model-online/bundles/`，不进入本仓库。
 - MuJoCo 仿真驱动包仅保留在本地开发机，已被 git 忽略。
 
 ## 决策
