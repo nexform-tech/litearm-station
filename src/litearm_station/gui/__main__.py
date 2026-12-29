@@ -122,12 +122,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     service_holder: dict[str, StationService] = {}
 
-    def policy_factory():
+    def policy_factory(*, selection=None):
         svc = service_holder["service"]
         _, arm = cfg.primary_arm()
         ready = np.asarray(arm.home, dtype=float)
         arm_cfg = getattr(svc.driver, "_arm_cfg", None)
-        return default_gui_policy_factory(cfg, creds, ready, resolve_ready_center(cfg, arm_cfg))
+        return default_gui_policy_factory(
+            cfg, creds, ready, resolve_ready_center(cfg, arm_cfg), selection
+        )
 
     service = StationService(
         cfg,

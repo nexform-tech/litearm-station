@@ -1,4 +1,10 @@
-"""Station state machine: IDLE -> RUNNING -> safe stop, with EMA/slew/limit guards."""
+"""Station state machine: IDLE -> RUNNING -> safe stop, plus model switching.
+
+Model switch sequence (B12)::
+
+    any -> stopping -> switching -> running
+                       \\-> safe_stop  (any failure, never keeps driving)
+"""
 
 from __future__ import annotations
 
@@ -26,6 +32,7 @@ class StationState(str, enum.Enum):
     IDLE = "idle"
     RUNNING = "running"
     STOPPING = "stopping"
+    SWITCHING = "switching"
     SAFE_STOP = "safe_stop"
     ERROR = "error"
 
@@ -93,6 +100,10 @@ class StationController:
         self.policy_errors = 0
         self.dropped_frames = 0
         self.total_ticks = 0
+        self._estop_generation = 0
+        self._switch_generation = 0
+        self.switches = 0
+        self.switch_failures = 0
 
     # -- lifecycle -----------------------------------------------------------------
 
@@ -102,6 +113,8 @@ class StationController:
     def start(self) -> None:
         if self.dry_run:
             raise SafetyError("dry-run controller cannot start motion")
+        if self.state == StationState.SWITCHING:
+            raise SafetyError("model switch is in progress")
         if self.policy is None:
             raise SafetyError("no policy configured")
         self.ema.reset(self.ready)
@@ -120,29 +133,97 @@ class StationController:
         self._enter_safe_state()
 
     def emergency_stop(self, reason: str) -> None:
+        # Local/remote estop always wins over a model switch in progress.
+        self._estop_generation += 1
         self.reason = reason
         self.state = StationState.STOPPING
         self._enter_safe_state()
 
+    def _apply_safe_stop(self) -> None:
+        mode = self.cfg.safe_stop
+        if self.dry_run:
+            return
+        if mode == "home":
+            self.driver.ramp_to(self.ready, max_vel=min(self.cfg.home_speed, self.cfg.max_speed))
+            self.target = self.ready.copy()
+        elif mode == "hold":
+            _, q, _ = self.driver.state()
+            self.driver.command(q)
+            self.target = np.asarray(q, dtype=np.float64)
+        elif mode == "off":
+            self.driver.torque_off()
+        else:
+            raise SafetyError(f"unknown safe_stop mode: {mode!r}")
+
     def _enter_safe_state(self) -> None:
         self.last_tick = None
-        mode = self.cfg.safe_stop
         try:
-            if self.dry_run:
-                pass
-            elif mode == "home":
-                self.driver.ramp_to(self.ready, max_vel=min(self.cfg.home_speed, self.cfg.max_speed))
-                self.target = self.ready.copy()
-            elif mode == "hold":
-                _, q, _ = self.driver.state()
-                self.driver.command(q)
-                self.target = np.asarray(q, dtype=np.float64)
-            elif mode == "off":
-                self.driver.torque_off()
-            else:
-                raise SafetyError(f"unknown safe_stop mode: {mode!r}")
+            self._apply_safe_stop()
             self.state = StationState.SAFE_STOP
         except Exception as exc:  # noqa: BLE001 - always report the failure state
+            self.reason = f"{self.reason} (safe_stop failed: {exc})"
+            self.state = StationState.ERROR
+
+    # -- model switching -----------------------------------------------------------
+
+    def prepare_switch(self, reason: str = "model switch") -> None:
+        """Stops and returns to the safe pose, then enters ``switching``.
+
+        Must succeed before the old policy is released and the new one is opened.
+        Raises ``SafetyError`` (state becomes ``error``) if the safe stop itself fails.
+        """
+        if self.dry_run:
+            raise SafetyError("dry-run controller cannot switch policy")
+        self.last_tick = None
+        self.reason = reason
+        self.state = StationState.STOPPING
+        try:
+            self._apply_safe_stop()
+        except Exception as exc:  # noqa: BLE001
+            self.reason = f"{reason} (safe_stop failed: {exc})"
+            self.state = StationState.ERROR
+            self.switch_failures += 1
+            raise SafetyError(self.reason) from exc
+        self.policy = None
+        self._switch_generation = self._estop_generation
+        self.state = StationState.SWITCHING
+
+    def complete_switch(self, policy: Callable[[np.ndarray], np.ndarray] | None = None) -> None:
+        """Finishes a switch: installs the new policy and enters ``running``."""
+        if self.state != StationState.SWITCHING:
+            # An estop/stop replaced the switching state: keep that safe state and reason.
+            raise SafetyError(f"cannot complete switch from state {self.state.value}")
+        if self._estop_generation != self._switch_generation:
+            self._fail_switch_state("emergency stop during model switch")
+            raise SafetyError(self.reason)
+        if policy is not None:
+            self.policy = policy
+        if self.policy is None or not callable(self.policy):
+            self._fail_switch_state("no policy configured")
+            raise SafetyError(self.reason)
+        self.ema.reset(self.ready)
+        self.target = self.ready.copy()
+        self.reason = ""
+        self.policy_starve = 0
+        now = self.clock()
+        self.last_tick = now
+        self.last_command = now
+        self.switches += 1
+        self.state = StationState.RUNNING
+
+    def fail_switch(self, reason: str) -> None:
+        """Aborts a switch: drops the policy and stays in the safe-stop state."""
+        self._fail_switch_state(reason)
+
+    def _fail_switch_state(self, reason: str) -> None:
+        self.policy = None
+        self.last_tick = None
+        self.reason = f"switch failed: {reason}"
+        self.switch_failures += 1
+        try:
+            self._apply_safe_stop()
+            self.state = StationState.SAFE_STOP
+        except Exception as exc:  # noqa: BLE001
             self.reason = f"{self.reason} (safe_stop failed: {exc})"
             self.state = StationState.ERROR
 
@@ -286,4 +367,6 @@ class StationController:
             "ticks": self.total_ticks,
             "dropped_frames": self.dropped_frames,
             "policy_errors": self.policy_errors,
+            "switches": self.switches,
+            "switch_failures": self.switch_failures,
         }

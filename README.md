@@ -90,6 +90,37 @@ litearm robot up --no-live                                 # 强制关闭 Live V
 环境检查（P0）：一次性回环验证与 MuJoCo 离屏渲染（无 `DISPLAY` 时默认 `MUJOCO_GL=egl`）
 记录见 `nexform-embodied-platform/docs/live-view.md`。
 
+### 策略切换状态机与安全（B12）
+
+Live View 选择新模型并 Start（`StationService.command("start", selection=...)`）时，控制环按以下状态机执行：
+
+```text
+任意状态（含 running） -> stopping（安全停机/回停） -> switching（释放旧会话 -> 打开新策略）
+                                                          |-> running（校验通过）
+                                                          `-> safe_stop / error（任何一步失败）
+```
+
+- `stopping` 先按 `station.safe_stop`（`home|hold|off`）停稳并回停，再释放旧策略会话（`policy.close()`）；
+- `switching` 由策略工厂/适配器打开新会话（`dream.DreamClient.policy({"checkpoint": ...})` 及模型列表/可服务校验），
+  校验通过后才调用 `complete_switch` 进入 `running`；模型不可用、schema/动作空间不匹配、超时等任何异常都会
+  `fail_switch` 进入 `safe_stop`（安全停机本身失败则 `error`），并清除策略、不再驱动电机；
+- 急停（`estop`）始终优先于切换与远程指令，切换过程中触发急停不会回到 `running`；
+- EMA、关节限幅、速度限摆、看门狗与推理饥饿停机逻辑保持不变。
+
+策略工厂不再写死单一 `RemoteBouncePolicy`：`station/policy.py` 的 `PolicyRegistry` 按
+`(embodiment, action_space)` 选择适配器（内置 `BouncePolicyAdapter` 支持 `litearm-pingpong` + `joint`）。
+`action_space=joint` 直接输出 7 维归一化关节目标；`action_space=eef` 必须通过
+`PolicyRegistry.register_eef_mapper(embodiment, mapper)` 显式声明 EEF→关节映射（IK 或模型 schema），
+没有映射时拒绝启动（`PolicyCompatibilityError`，不猜测），并进入安全停机。
+
+MuJoCo 仿真端到端验证记录（2026-12-29）：用 `examples/station.mujoco-live.yaml` 同款配置（`mujoco` 驱动 +
+`live.model_fixed=false`），通过 `LiveViewBridge` 模拟页面选择并 Start：
+1. 选择 `local/litearm-pingpong-v3-7750` + `joint` → `running`，策略被调用；
+2. 运行中切换到 `local/litearm-pingpong-400` + `joint` → 先安全停稳、关闭旧策略（旧策略调用数不再增长），
+   打开新策略后 `running`，状态流上报 `("local/litearm-pingpong-400", "joint")`，`switches=2`；
+3. 请求 `eef` → 因未声明显式 EEF→关节映射被拒绝，进入 `safe_stop`，机械臂保持静止（漂移 < 1e-6 rad）；
+4. 重启后请求不存在的 checkpoint → 进入 `safe_stop` 并返回错误原因。
+
 ## 图形界面（本地 daemon + 浏览器/嵌入式窗口）
 
 ```bash

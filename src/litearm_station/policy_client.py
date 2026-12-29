@@ -124,6 +124,15 @@ class RemoteBouncePolicy:
         """The underlying DreamClient once open (carries ``last_timing`` for Live View)."""
         return self._client
 
+    @property
+    def checkpoint(self) -> str:
+        return self.cfg.checkpoint
+
+    @property
+    def action_space(self) -> str:
+        # The bounce policy consumes normalized 7-DOF joint targets.
+        return "joint"
+
     # -- lifecycle ---------------------------------------------------------
 
     def open(self) -> "RemoteBouncePolicy":
@@ -133,29 +142,53 @@ class RemoteBouncePolicy:
             raise PolicyFatal("DREAM_API_KEY is not set")
         _settings.ensure_dream_importable()
         self.cfg.apply_environment()
-        import dream  # noqa: E402
-        self._dream = dream
-        self._client = dream.DreamClient(api_key=self.cfg.api_key)
+        try:
+            import dream  # noqa: E402
 
-        models = self._client.get_models()
-        matched = next((m for m in models if m.id == self.cfg.checkpoint), None)
-        if matched is None:
-            raise PolicyFatal(
-                f"checkpoint {self.cfg.checkpoint!r} is not in /v1/models: {[m.id for m in models]}"
+            self._dream = dream
+            self._client = dream.DreamClient(api_key=self.cfg.api_key)
+        except Exception as exc:  # noqa: BLE001 - normalize into PolicyFatal for switch handling
+            self._drop_client()
+            raise PolicyFatal(f"dream client init failed: {type(exc).__name__}: {exc}") from exc
+
+        try:
+            models = self._client.get_models()
+            matched = next((m for m in models if m.id == self.cfg.checkpoint), None)
+            if matched is None:
+                raise PolicyFatal(
+                    f"checkpoint {self.cfg.checkpoint!r} is not in /v1/models: {[m.id for m in models]}"
+                )
+            if not matched.servable:
+                raise PolicyFatal(f"checkpoint {self.cfg.checkpoint!r} is not servable")
+            self._client.policy(
+                {
+                    "checkpoint": self.cfg.checkpoint,
+                    "action_hz": self.cfg.action_hz,
+                    "execution_horizon": self.cfg.execution_horizon,
+                    "timeout_ms": self.cfg.timeout_ms,
+                    "strict": self.cfg.strict,
+                    "_record": False,
+                }
             )
-        if not matched.servable:
-            raise PolicyFatal(f"checkpoint {self.cfg.checkpoint!r} is not servable")
-        self._client.policy(
-            {
-                "checkpoint": self.cfg.checkpoint,
-                "action_hz": self.cfg.action_hz,
-                "execution_horizon": self.cfg.execution_horizon,
-                "timeout_ms": self.cfg.timeout_ms,
-                "strict": self.cfg.strict,
-                "_record": False,
-            }
-        )
+        except PolicyFatal:
+            self._drop_client()
+            raise
+        except Exception as exc:  # noqa: BLE001 - model unavailable / timeout / protocol error
+            self._drop_client()
+            raise PolicyFatal(
+                f"policy open failed for checkpoint {self.cfg.checkpoint!r}: "
+                f"{type(exc).__name__}: {exc}"
+            ) from exc
         return self
+
+    def _drop_client(self) -> None:
+        client = self._client
+        self._client = None
+        if client is not None:
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     def reset_episode(self) -> None:
         if self._client is not None:

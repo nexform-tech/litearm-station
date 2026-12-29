@@ -9,6 +9,7 @@ safety constraints.
 from __future__ import annotations
 
 import copy
+import inspect
 import threading
 import time
 import uuid
@@ -38,10 +39,20 @@ from ..policy_client import PolicyStats
 from ..station.controller import ControlConfig, StationController, StationState
 from ..station.errors import RunnerError
 from ..station.link import LinkConfig, PlatformLink
+from ..station.policy import (
+    ACTION_SPACES,
+    PolicyCompatibilityError,
+    PolicyRegistry,
+    PolicySelection,
+    default_policy_registry,
+    open_policy_from_registry,
+    selection_from_any,
+)
 from .logs import StationLog, default_log_dir, format_logs
 
 MOTION_ACTIONS = ("start", "stop", "home", "reset")
 CONTROL_ACTIONS = MOTION_ACTIONS + ("estop",)
+CHECKPOINT_MAX_CHARS = 128
 
 
 # -- shared helpers (also re-exported by station.runner) --------------------------
@@ -75,17 +86,50 @@ def control_config(cfg: StationConfig, arm_cfg: Any = None) -> ControlConfig:
     )
 
 
-def create_policy(cfg: StationConfig, creds: Credentials, ready: np.ndarray, ready_center: np.ndarray):
-    """Open the configured policy backend."""
+def create_policy(
+    cfg: StationConfig,
+    creds: Credentials,
+    ready: np.ndarray,
+    ready_center: np.ndarray,
+    selection: Any = None,
+    *,
+    registry: PolicyRegistry | None = None,
+):
+    """Open the configured policy backend for ``selection`` (default: configured checkpoint)."""
     backend = cfg.policy.backend
+    selected = selection_from_any(selection)
+    if selected is None:
+        selected = PolicySelection(checkpoint=cfg.policy.checkpoint, action_space=None)
+    else:
+        selected = selected.normalized(cfg.policy.checkpoint)
+    if selected.action_space is not None and selected.action_space not in ACTION_SPACES:
+        raise PolicyCompatibilityError(
+            f"invalid action_space {selected.action_space!r}: expected one of {ACTION_SPACES}"
+        )
     if backend == "platform":
-        from ..policy_client import RemoteBouncePolicy
-
-        settings = policy_settings(cfg, creds)
-        return RemoteBouncePolicy(settings, ready, ready_center).open()
+        return open_policy_from_registry(
+            registry or default_policy_registry(),
+            selected,
+            cfg=cfg,
+            creds=creds,
+            ready=ready,
+            ready_center=ready_center,
+            settings=policy_settings(cfg, creds),
+        )
     if backend == "local":
         if not cfg.policy.npz_path:
             raise RunnerError("policy.npz_path is required when policy.backend is 'local'")
+        effective_space = selected.effective_action_space
+        if effective_space != "joint":
+            raise PolicyCompatibilityError(
+                f"local policy backend supports only action_space 'joint', got {effective_space!r}"
+            )
+        configured = (cfg.policy.checkpoint or "").strip()
+        if selected.checkpoint and configured and selected.checkpoint != configured:
+            raise PolicyCompatibilityError(
+                f"local policy backend cannot switch checkpoint: configured {configured!r}, "
+                f"requested {selected.checkpoint!r}"
+            )
         from ..drivers.litearm import _import_driver_modules, find_project_dir
 
         project = find_project_dir(cfg.driver.project_dir or None)
@@ -117,11 +161,25 @@ class ZeroPolicy:
         return None
 
 
-def default_gui_policy_factory(cfg: StationConfig, creds: Credentials, ready: np.ndarray, ready_center: np.ndarray):
+def default_gui_policy_factory(
+    cfg: StationConfig,
+    creds: Credentials,
+    ready: np.ndarray,
+    ready_center: np.ndarray,
+    selection: Any = None,
+    *,
+    registry: PolicyRegistry | None = None,
+):
     """Fake driver + no inference credentials -> zero policy so the UI is usable offline."""
     if cfg.driver.mode == "fake" and cfg.policy.backend == "platform" and not creds.api_key:
-        return ZeroPolicy(action_dim=len(ready))
-    return create_policy(cfg, creds, ready, ready_center)
+        selected = selection_from_any(selection)
+        fallback = (cfg.live.model or cfg.policy.checkpoint or "").strip()
+        if selected is None or (
+            (selected.checkpoint or fallback) == fallback
+            and selected.effective_action_space == "joint"
+        ):
+            return ZeroPolicy(action_dim=len(ready))
+    return create_policy(cfg, creds, ready, ready_center, selection, registry=registry)
 
 
 def ball_in_range(
@@ -218,6 +276,7 @@ class StationService:
         session_prefix: str = "up",
         live_enabled: bool | None = None,
         live_bridge_factory: Callable[..., Any] | None = None,
+        policy_registry: PolicyRegistry | None = None,
     ) -> None:
         self.cfg = cfg
         self.creds = creds
@@ -234,6 +293,7 @@ class StationService:
         self.session_prefix = session_prefix
         self.live_enabled = live_enabled
         self._live_bridge_factory = live_bridge_factory
+        self._policy_registry = policy_registry
         self.live: Any = None
         self._live_error = ""
         self.log = log or StationLog(
@@ -255,6 +315,7 @@ class StationService:
         self._controller: StationController | None = None
         self._link: PlatformLink | None = None
         self._policy: Any = None
+        self._policy_selection: PolicySelection | None = None
         self._ctrl_cfg: ControlConfig | None = None
         self._open_driver = False
         self._exit_code = 0
@@ -386,6 +447,7 @@ class StationService:
                 self._ctrl_cfg = ctrl_cfg
                 self._link = link
                 self._policy = None
+                self._policy_selection = None
                 self._platform_error = platform_error
                 self._exit_code = 0
                 self._start_error = ""
@@ -532,6 +594,7 @@ class StationService:
             self._link = None
             self._drv = None
             self._policy = None
+            self._policy_selection = None
             self._lock = None
             self._open_driver = False
             return result
@@ -558,7 +621,7 @@ class StationService:
 
     # -- commands ------------------------------------------------------------------
 
-    def command(self, action: str) -> dict[str, Any]:
+    def command(self, action: str, *, selection: Any = None) -> dict[str, Any]:
         action = str(action or "").strip().lower()
         if action not in CONTROL_ACTIONS:
             raise ValueError(f"unknown control action: {action!r} (expected one of {CONTROL_ACTIONS})")
@@ -570,6 +633,10 @@ class StationService:
             controller.emergency_stop("estop")
             self._log("warn", "estop requested")
             return {"ok": True, "action": action, "state": self.state_value, "message": "emergency stop"}
+        if selection is not None and action != "start":
+            message = "model selection is only valid with start"
+            self._log("warn", f"{action} rejected: {message}")
+            return {"ok": False, "action": action, "state": self.state_value, "message": message}
         if self.dry_run:
             message = "dry-run: motion commands are disabled"
             self._log("warn", f"{action} rejected: {message}")
@@ -584,7 +651,7 @@ class StationService:
                     "message": self._start_error or "controller not ready",
                 }
             if action == "start":
-                return self._cmd_start(controller)
+                return self._cmd_start(controller, selection=selection)
             try:
                 if action == "stop":
                     controller.stop("remote stop")
@@ -601,33 +668,152 @@ class StationService:
                 self._log("error", f"{action} failed: {exc}")
                 return {"ok": False, "action": action, "state": self.state_value, "message": str(exc)}
 
-    def _cmd_start(self, controller: StationController) -> dict[str, Any]:
+    # -- model selection / switching ------------------------------------------------
+
+    @staticmethod
+    def _parse_selection(selection: Any) -> PolicySelection | None:
+        parsed = selection_from_any(selection)
+        if parsed is None:
+            return None
+        checkpoint_raw = parsed.checkpoint
+        if checkpoint_raw is not None:
+            if not isinstance(checkpoint_raw, str):
+                raise ValueError("invalid checkpoint: expected a string")
+            checkpoint = checkpoint_raw.strip()
+            if not checkpoint:
+                raise ValueError("invalid checkpoint: empty")
+            if len(checkpoint) > CHECKPOINT_MAX_CHARS:
+                raise ValueError(
+                    f"invalid checkpoint: longer than {CHECKPOINT_MAX_CHARS} characters"
+                )
+        else:
+            checkpoint = None
+        action_space = parsed.action_space
+        if action_space is not None:
+            if not isinstance(action_space, str):
+                raise ValueError("invalid action_space: expected 'eef', 'joint' or None")
+            action_space = action_space.strip()
+            if action_space not in ACTION_SPACES:
+                raise ValueError(
+                    f"invalid action_space {parsed.action_space!r}: expected one of {ACTION_SPACES}"
+                )
+        if checkpoint is None:
+            if action_space is not None:
+                raise ValueError("invalid model selection: action_space requires a checkpoint")
+            return None
+        return PolicySelection(checkpoint=checkpoint, action_space=action_space)
+
+    def _default_checkpoint(self) -> str | None:
+        return (
+            (self.cfg.policy.checkpoint or "").strip()
+            or (self.cfg.live.model or "").strip()
+            or None
+        )
+
+    def _selection_matches_current(self, selection: PolicySelection) -> bool:
+        current = self._policy_selection
+        if current is None:
+            return False
+        if selection.checkpoint != current.checkpoint:
+            return False
+        return selection.effective_action_space == current.effective_action_space
+
+    @staticmethod
+    def _factory_accepts_selection(factory: Callable[..., Any]) -> bool:
+        try:
+            signature = inspect.signature(factory)
+        except (TypeError, ValueError):
+            return False
+        for param in signature.parameters.values():
+            if param.kind == inspect.Parameter.VAR_KEYWORD:
+                return True
+            if param.name == "selection" and param.kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            ):
+                return True
+        return False
+
+    def _open_selected_policy(self, controller: StationController, selection: PolicySelection) -> Any:
+        factory = self._policy_factory_override
+        if factory is not None:
+            if self._factory_accepts_selection(factory):
+                return factory(selection=selection)
+            # Legacy zero-argument factories can only run the station's configured model.
+            fallback = self._default_checkpoint()
+            if selection.checkpoint != fallback or selection.effective_action_space != "joint":
+                raise PolicyCompatibilityError(
+                    "station policy factory does not support model selection: "
+                    f"requested checkpoint {selection.checkpoint!r} "
+                    f"action_space {selection.action_space!r}"
+                )
+            return factory()
+        return create_policy(
+            self.cfg,
+            self.creds,
+            controller.ready,
+            controller.ready_center,
+            selection=selection,
+            registry=self._policy_registry,
+        )
+
+    def _attach_live_policy(
+        self, policy: Any, selection: PolicySelection | None = None
+    ) -> None:
+        live = self.live
+        if live is None:
+            return
+        try:
+            if hasattr(live, "set_dream_client"):
+                dream_client = getattr(policy, "dream_client", None)
+                if dream_client is not None:
+                    live.set_dream_client(dream_client)
+            if selection is not None and hasattr(live, "set_running_model"):
+                live.set_running_model(selection.checkpoint, selection.action_space)
+        except Exception:  # noqa: BLE001 - Live View never affects control
+            pass
+
+    def _start_guard_message(self) -> str | None:
+        link = self._link
+        if link is not None and not link.connected:
+            return "platform link is not connected; start refused"
+        if link is None and not self.local and self.cfg.driver.mode != "fake":
+            return "platform lease required; start refused"
+        return None
+
+    def _cmd_start(self, controller: StationController, *, selection: Any = None) -> dict[str, Any]:
+        try:
+            parsed = self._parse_selection(selection)
+        except ValueError as exc:
+            message = str(exc)
+            self._log("warn", f"start rejected: {message}")
+            return {"ok": False, "action": "start", "state": self.state_value, "message": message}
+        if parsed is not None:
+            return self._cmd_start_selected(controller, parsed)
         if controller.state == StationState.RUNNING:
             self._log("info", "already running")
             return {"ok": True, "action": "start", "state": self.state_value, "message": "already running"}
-        link = self._link
-        if link is not None and not link.connected:
-            message = "platform link is not connected; start refused"
-            self._log("warn", message)
-            return {"ok": False, "action": "start", "state": self.state_value, "message": message}
-        if link is None and not self.local and self.cfg.driver.mode != "fake":
-            message = "platform lease required; start refused"
-            self._log("warn", message)
-            return {"ok": False, "action": "start", "state": self.state_value, "message": message}
+        guard = self._start_guard_message()
+        if guard is not None:
+            self._log("warn", guard)
+            return {"ok": False, "action": "start", "state": self.state_value, "message": guard}
         if self._policy is None:
             try:
                 factory = self._policy_factory_override or (
-                    lambda: create_policy(self.cfg, self.creds, controller.ready, controller.ready_center)
+                    lambda: create_policy(
+                        self.cfg,
+                        self.creds,
+                        controller.ready,
+                        controller.ready_center,
+                        registry=self._policy_registry,
+                    )
                 )
                 self._policy = factory()
+                self._policy_selection = PolicySelection(
+                    checkpoint=self._default_checkpoint(), action_space=None
+                )
                 controller.set_policy(self._policy)
-                live = self.live
-                if live is not None and hasattr(live, "set_dream_client"):
-                    if hasattr(self._policy, "dream_client") and self._policy.dream_client is not None:
-                        try:
-                            live.set_dream_client(self._policy.dream_client)
-                        except Exception:  # noqa: BLE001
-                            pass
+                self._attach_live_policy(self._policy)
                 self._log("info", "policy opened")
             except Exception as exc:  # noqa: BLE001
                 self._log("error", f"policy open failed: {exc}")
@@ -640,6 +826,79 @@ class StationService:
         except Exception as exc:  # noqa: BLE001
             self._log("error", f"start failed: {exc}")
             return {"ok": False, "action": "start", "state": self.state_value, "message": f"start failed: {exc}"}
+
+    def _cmd_start_selected(
+        self, controller: StationController, selection: PolicySelection
+    ) -> dict[str, Any]:
+        if controller.state == StationState.RUNNING:
+            if self._selection_matches_current(selection) and self._policy is not None:
+                self._log("info", "already running")
+                return {"ok": True, "action": "start", "state": self.state_value, "message": "already running"}
+        guard = self._start_guard_message()
+        if guard is not None:
+            self._log("warn", guard)
+            return {"ok": False, "action": "start", "state": self.state_value, "message": guard}
+        if (
+            self._policy is not None
+            and controller.state != StationState.RUNNING
+            and self._selection_matches_current(selection)
+        ):
+            try:
+                self._toss_ball(controller)
+                controller.start()
+                self._log("info", "started")
+                return {"ok": True, "action": "start", "state": self.state_value, "message": "started"}
+            except Exception as exc:  # noqa: BLE001
+                self._log("error", f"start failed: {exc}")
+                return {"ok": False, "action": "start", "state": self.state_value, "message": f"start failed: {exc}"}
+        return self._switch_and_start(controller, selection)
+
+    def _switch_and_start(
+        self, controller: StationController, selection: PolicySelection
+    ) -> dict[str, Any]:
+        """Safe-stop -> release old session -> open new policy -> validate -> running."""
+        space = selection.action_space or "joint"
+        self._log(
+            "info",
+            f"switching policy checkpoint={selection.checkpoint!r} action_space={space!r}",
+        )
+        try:
+            controller.prepare_switch(f"switch to {selection.checkpoint}")
+        except Exception as exc:  # noqa: BLE001
+            message = f"policy switch failed: {exc}"
+            self._log("error", message)
+            return {"ok": False, "action": "start", "state": self.state_value, "message": message}
+
+        old_policy = self._policy
+        self._policy = None
+        self._policy_selection = None
+        close_policy(old_policy)
+
+        try:
+            new_policy = self._open_selected_policy(controller, selection)
+        except Exception as exc:  # noqa: BLE001 - model unavailable / schema / timeout
+            controller.fail_switch(f"{type(exc).__name__}: {exc}")
+            message = f"policy switch failed: {type(exc).__name__}: {exc}"
+            self._log("error", message)
+            return {"ok": False, "action": "start", "state": self.state_value, "message": message}
+
+        try:
+            controller.complete_switch(new_policy)
+        except Exception as exc:  # noqa: BLE001 - e.g. estop during switch
+            close_policy(new_policy)
+            message = f"policy switch failed: {exc}"
+            self._log("error", message)
+            return {"ok": False, "action": "start", "state": self.state_value, "message": message}
+
+        self._policy = new_policy
+        self._policy_selection = selection
+        self._attach_live_policy(new_policy, selection)
+        self._toss_ball(controller)
+        self._log(
+            "info",
+            f"switched checkpoint={selection.checkpoint!r} action_space={space!r} state=running",
+        )
+        return {"ok": True, "action": "start", "state": self.state_value, "message": "started"}
 
     # -- control loop --------------------------------------------------------------
 
@@ -816,9 +1075,17 @@ class StationService:
             }
 
         pol_stats = policy_summary(self._policy) or {}
+        active_selection = self._policy_selection
         policy = {
             "backend": self.cfg.policy.backend,
-            "checkpoint": self.cfg.policy.checkpoint,
+            "checkpoint": (
+                active_selection.checkpoint
+                if active_selection is not None and active_selection.checkpoint
+                else self.cfg.policy.checkpoint
+            ),
+            "action_space": (
+                active_selection.effective_action_space if active_selection is not None else "joint"
+            ),
             "requests": int(pol_stats.get("requests", 0)),
             "retries": int(pol_stats.get("retries", 0)),
             "failures": int(pol_stats.get("failures", 0)),
