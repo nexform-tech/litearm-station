@@ -40,7 +40,18 @@ class PlatformClientTest(unittest.TestCase):
             payload = json.loads(body)
             assert payload["serial"] == "LA4-A-001"
             assert payload["capabilities"] == {"driver": "litearm"}
-            return json_response(200, {"id": "dev_1", "serial": "LA4-A-001", "status": "OFFLINE"})
+            return json_response(200, {
+                    "id": "dev_1",
+                    "name": "A",
+                    "serial": "LA4-A-001",
+                    "model": "LiteArm V4",
+                    "status": "OFFLINE",
+                    "last_seen_at": None,
+                    "firmware_version": "",
+                    "sdk_version": "",
+                    "capabilities": None,
+                    "created_at": "2026-12-30T00:00:00.000Z",
+                })
 
         transport = FakeTransport(handler)
         client = PlatformClient("https://platform.test", "lta_key", transport=transport)
@@ -58,7 +69,18 @@ class PlatformClientTest(unittest.TestCase):
             assert url == "https://platform.test/api/v1/devices/register"
             assert headers["Authorization"] == "Bearer lta_key"
             assert "Idempotency-Key" not in headers
-            return json_response(200, {"id": "dev_1", "serial": "LA4-A-001", "status": "OFFLINE"})
+            return json_response(200, {
+                    "id": "dev_1",
+                    "name": "A",
+                    "serial": "LA4-A-001",
+                    "model": "LiteArm V4",
+                    "status": "OFFLINE",
+                    "last_seen_at": None,
+                    "firmware_version": "",
+                    "sdk_version": "",
+                    "capabilities": None,
+                    "created_at": "2026-12-30T00:00:00.000Z",
+                })
 
         transport = FakeTransport(handler)
         client = PlatformClient("https://platform.test", "lta_key", transport=transport)
@@ -69,14 +91,36 @@ class PlatformClientTest(unittest.TestCase):
         def handler(method, url, headers, body):
             if method == "POST" and url.endswith("/devices/dev_1/lease"):
                 assert json.loads(body) == {"session_id": "session-1", "ttl_seconds": 15}
-                return json_response(200, {"device_id": "dev_1", "session_id": "session-1"})
+                return json_response(
+                    200,
+                    {
+                        "device_id": "dev_1",
+                        "session_id": "session-1",
+                        "expires_at": "2026-12-30T00:00:30.000Z",
+                        "fencing_token": 1,
+                    },
+                )
             if method == "DELETE" and "/devices/dev_1/lease?" in url:
                 assert "session_id=session-1" in url
                 return json_response(200, {"device_id": "dev_1", "released": True})
             if method == "DELETE" and url.endswith("/devices/dev_1"):
                 return json_response(200, {"id": "dev_1", "deleted": True})
             if method == "GET" and url.endswith("/me"):
-                return json_response(200, {"tenant": {"slug": "t"}})
+                return json_response(
+                    200,
+                    {
+                        "key": {
+                            "id": "key_1",
+                            "name": "k",
+                            "prefix": "lta_test",
+                            "scopes": ["devices:read"],
+                            "expires_at": None,
+                            "created_at": "2026-12-30T00:00:00.000Z",
+                        },
+                        "tenant": {"id": "tnt_1", "name": "T", "slug": "t"},
+                        "limits": {"page_size_default": 50, "page_size_max": 100},
+                    },
+                )
             return json_response(404, {"error": {"code": "not_found", "message": "no"}})
 
         client = PlatformClient("https://platform.test", "lta_key", transport=FakeTransport(handler))

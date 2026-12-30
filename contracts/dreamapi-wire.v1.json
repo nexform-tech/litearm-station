@@ -1,0 +1,189 @@
+{
+  "version": "dreamapi-wire.v1",
+  "description": "DreamAPI wire protocol fixture shared by inference gateway tests and the official dreamlabs-client compatibility test. Envelope fields follow inference/errors.py and docs/compatibility.md.",
+  "cases": {
+    "ok": {
+      "request": {
+        "checkpoint": "local/litearm-demo-core",
+        "session_id": "ses_demo_1",
+        "reset": false,
+        "observation": {
+          "state.arm_q": [
+            0.6,
+            -0.2,
+            0.1,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "state.arm_dq": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ]
+        }
+      },
+      "response": {
+        "status": {
+          "code": "DA-0000",
+          "name": "OK",
+          "retryable": false,
+          "trace_id": "trace-ok-1"
+        },
+        "session_id": "ses_demo_1",
+        "actions": {
+          "joint": [
+            [
+              1.0,
+              -0.4,
+              0.1,
+              0.0,
+              0.0,
+              0.0,
+              0.0
+            ]
+          ],
+          "per_key": {
+            "action.joint": [
+              [
+                1.0,
+                -0.4,
+                0.1,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ]
+            ]
+          }
+        },
+        "timing": {
+          "serve_infer_ms": 1,
+          "gateway_ms": 2
+        }
+      }
+    },
+    "new_session": {
+      "request": {
+        "checkpoint": "local/litearm-demo-core",
+        "session_id": null,
+        "reset": false,
+        "observation": {
+          "state.arm_q": [
+            0.6,
+            -0.2,
+            0.1,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "state.arm_dq": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ]
+        }
+      },
+      "response": {
+        "status": {
+          "code": "DA-0001",
+          "name": "OK_NEW_SESSION",
+          "reason": "new",
+          "retryable": false,
+          "trace_id": "trace-new-1"
+        },
+        "session_id": "ses_demo_1",
+        "actions": {
+          "joint": [
+            [
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0,
+              0.0
+            ]
+          ],
+          "per_key": {
+            "action.joint": [
+              [
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0
+              ]
+            ]
+          }
+        },
+        "timing": {
+          "serve_infer_ms": 1,
+          "gateway_ms": 2
+        }
+      }
+    },
+    "session_expired": {
+      "request": {
+        "checkpoint": "local/litearm-demo-core",
+        "session_id": "ses_expired",
+        "reset": false,
+        "observation": {
+          "state.arm_q": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "state.arm_dq": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ]
+        }
+      },
+      "response": {
+        "status": {
+          "code": "DA-0001",
+          "name": "OK_NEW_SESSION",
+          "reason": "expired",
+          "retryable": false,
+          "trace_id": "trace-exp-1",
+          "detail": "upstream session was evicted or expired"
+        },
+        "session_id": "ses_demo_2"
+      }
+    },
+    "contract_mismatch": {
+      "response": {
+        "status": {
+          "code": "DA-4000",
+          "name": "BAD_REQUEST",
+          "reason": "contract_mismatch",
+          "retryable": false,
+          "trace_id": "trace-cm-1",
+          "detail": "action_hz must be 50, got 20"
+        }
+      }
+    }
+  }
+}

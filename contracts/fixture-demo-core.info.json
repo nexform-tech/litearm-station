@@ -1,0 +1,89 @@
+{
+  "model": "litearm-demo-core",
+  "engine": {
+    "version": "0.1.0",
+    "config_contract": 2,
+    "min_version": "0.1.0"
+  },
+  "backend": "mlp_npz",
+  "state_parts": {
+    "arm_q": 7,
+    "arm_dq": 7
+  },
+  "client_state_parts": {
+    "arm_q": 7,
+    "arm_dq": 7
+  },
+  "session_state_parts": {},
+  "action_parts": {
+    "joint": 7
+  },
+  "action_schema": {
+    "joint": 7
+  },
+  "embodiment_config": {
+    "state": {
+      "arm_q": [
+        0,
+        7
+      ],
+      "arm_dq": [
+        7,
+        14
+      ]
+    },
+    "action": {
+      "joint": [
+        0,
+        7
+      ]
+    },
+    "video": {
+      "top": "observation.images.top"
+    }
+  },
+  "required_capabilities": [],
+  "embodiment": "litearm",
+  "manifest": {
+    "name": "litearm-demo-core",
+    "version": "0.1.0",
+    "digest": "sha256:bf6a83c364003a9368fa7729cc8d41bc6ee00041f0a55b6455e13fe8ea6e6e9c"
+  },
+  "state_width": 14,
+  "action_width": 7,
+  "horizon": 1,
+  "action_hz": 50.0,
+  "inputs": [
+    {
+      "part": "arm_q",
+      "width": 7,
+      "source": "client",
+      "offset": null,
+      "scale": null,
+      "aliases": []
+    },
+    {
+      "part": "arm_dq",
+      "width": 7,
+      "source": "client",
+      "offset": null,
+      "scale": null,
+      "aliases": []
+    }
+  ],
+  "outputs": [
+    {
+      "part": "joint",
+      "width": 7
+    }
+  ],
+  "postprocess": null,
+  "backend_metadata": {},
+  "stateless": true,
+  "endpoints": [
+    "GET /health",
+    "GET /info",
+    "POST /act",
+    "POST /reset"
+  ]
+}

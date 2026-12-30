@@ -10,7 +10,9 @@ caller's fallback config (from ``station.yaml``) is used instead.
 
 from __future__ import annotations
 
+import json
 import time
+import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
@@ -42,7 +44,16 @@ class PolicyError(Exception):
 
 
 class PolicyUnavailable(PolicyError):
-    """Retryable failure exhausted (timeout / server error / protocol error)."""
+    """The policy call did not return an action.
+
+    ``result_unknown`` is True when the request may have executed upstream (timeout,
+    protocol error, exhausted session-expired retry): the caller must enter safe stop
+    and reset the session instead of reusing the old observation.
+    """
+
+    def __init__(self, message: str, *, result_unknown: bool = False) -> None:
+        super().__init__(message)
+        self.result_unknown = bool(result_unknown)
 
 
 class PolicyFatal(PolicyError):
@@ -201,6 +212,7 @@ class ContractSession:
         self.video_max_age_s = video_max_age_s
         self.model_record: Any = None
         self.video_missing_roles: list[str] = []
+        self.required_capabilities: list[str] = []
 
     @property
     def dream_client(self):
@@ -283,6 +295,7 @@ class ContractSession:
                 raise PolicyFatal(f"checkpoint {self.cfg.checkpoint!r} is not servable")
             self.model_record = matched
             self._check_embodiment(matched)
+            self._apply_model_extras(matched)
             config = self._resolve_config(matched)
             spec = EmbodimentSpec.from_config(config)
             self.spec = spec
@@ -294,7 +307,7 @@ class ContractSession:
             policy_config: dict[str, Any] = {
                 "checkpoint": self.cfg.checkpoint,
                 "embodiment": config,
-                "action_hz": self.cfg.action_hz,
+                "action_hz": self._action_hz,
                 "execution_horizon": self.cfg.execution_horizon,
                 "timeout_ms": self.cfg.timeout_ms,
                 "strict": self.cfg.strict,
@@ -311,6 +324,26 @@ class ContractSession:
                 f"{type(exc).__name__}: {exc}"
             ) from exc
         return self
+
+    def _apply_model_extras(self, model: Any) -> None:
+        """Use the contract's action_hz / required_capabilities when /v1/models exposes them.
+
+        The official client keeps its Model dataclass minimal, so optional contract fields are
+        read from the HTTP /v1/models response (falling back to attributes on the record).
+        """
+        extras: dict[str, Any] = {}
+        for key in ("action_hz", "required_capabilities"):
+            if hasattr(model, key):
+                extras[key] = getattr(model, key)
+        fetched = _fetch_contract_extras(self.cfg, self.cfg.checkpoint)
+        for key, value in (fetched or {}).items():
+            extras.setdefault(key, value)
+        action_hz = extras.get("action_hz")
+        if isinstance(action_hz, (int, float)) and not isinstance(action_hz, bool) and action_hz > 0:
+            self._action_hz = float(action_hz)
+        caps = extras.get("required_capabilities")
+        if isinstance(caps, (list, tuple)):
+            self.required_capabilities = [str(item) for item in caps if str(item)]
 
     def _check_embodiment(self, model: Any) -> None:
         expected = self.expected_embodiment
@@ -460,32 +493,135 @@ class ContractSession:
         self.stats.record_rtt((time.perf_counter() - t0) * 1000.0)
         return self._parse_action(reply)
 
+    RETRYABLE_SERVER_REASONS = frozenset(
+        {"pool_warming", "rate_limited", "queue_timeout", "pool_full"}
+    )
+
     def _get_action_with_retry(self) -> dict:
+        """Call get_action with safe retry classification (Phase 1).
+
+        * DreamTimeout / DreamProtocolError: the request may have executed upstream
+          (state advanced and/or billed), so never retry -> result_unknown.
+        * DreamSessionExpired: the official contract allows one resend on the new session.
+        * DreamServerError: only explicit retryable refusals that guarantee the request was
+          not executed (pool_warming/rate_limited/queue_timeout/pool_full) are retried.
+        * Auth/bad-request/action errors and unknown errors are fatal.
+        """
         dream = self._dream
-        attempts = max(0, int(self.cfg.retries)) + 1
-        last_exc: Exception | None = None
-        for attempt in range(attempts):
+        retries_allowed = max(0, int(self.cfg.retries))
+        retryable_used = 0
+        session_retries = 0
+
+        def _types(*names: str) -> tuple[type[BaseException], ...]:
+            return tuple(
+                cls
+                for cls in (getattr(dream, name, None) for name in names)
+                if isinstance(cls, type) and issubclass(cls, BaseException)
+            )
+
+        timeout_types = _types("DreamTimeout")
+        protocol_types = _types("DreamProtocolError", "DreamTransportError")
+        session_expired_types = _types("DreamSessionExpired")
+        server_types = _types("DreamServerError")
+        fatal_server_types = _types("DreamAuthError", "DreamBadRequest", "DreamActionError")
+
+        while True:
             try:
                 return self._client.get_action()
-            except dream.DreamSessionExpired as exc:
-                self.stats.session_expired += 1
-                last_exc = exc
-                if attempt + 1 < attempts:
-                    self.stats.retries += 1
-                    continue
-            except (dream.DreamTimeout, dream.DreamProtocolError) as exc:
-                self.stats.last_error = f"{type(exc).__name__}: {exc}"
-                last_exc = exc
-                if attempt + 1 < attempts:
-                    self.stats.retries += 1
-                    time.sleep(self.cfg.retry_backoff_s)
-                    continue
-            except dream.DreamError as exc:
+            except Exception as exc:  # noqa: BLE001 - classified below against dream types
+                if session_expired_types and isinstance(exc, session_expired_types):
+                    self.stats.session_expired += 1
+                    self.stats.last_error = f"{type(exc).__name__}: {exc}"
+                    if session_retries < 1:
+                        session_retries += 1
+                        self.stats.retries += 1
+                        continue
+                    self.stats.failures += 1
+                    raise PolicyUnavailable(
+                        f"get_action failed after session expiry retry (result unknown): {exc}",
+                        result_unknown=True,
+                    ) from exc
+                if timeout_types and isinstance(exc, timeout_types):
+                    self.stats.failures += 1
+                    self.stats.last_error = f"{type(exc).__name__}: {exc}"
+                    raise PolicyUnavailable(
+                        f"get_action timed out (result unknown): {type(exc).__name__}: {exc}",
+                        result_unknown=True,
+                    ) from exc
+                if protocol_types and isinstance(exc, protocol_types):
+                    self.stats.failures += 1
+                    self.stats.last_error = f"{type(exc).__name__}: {exc}"
+                    raise PolicyUnavailable(
+                        f"get_action protocol error (result unknown): {type(exc).__name__}: {exc}",
+                        result_unknown=True,
+                    ) from exc
+                if fatal_server_types and isinstance(exc, fatal_server_types):
+                    self.stats.failures += 1
+                    self.stats.last_error = f"{type(exc).__name__}: {exc}"
+                    raise PolicyFatal(f"{type(exc).__name__}: {exc}") from exc
+                if server_types and isinstance(exc, server_types):
+                    reason = str(getattr(exc, "reason", "") or "")
+                    retryable = bool(getattr(exc, "retryable", False))
+                    if (
+                        retryable
+                        and reason in self.RETRYABLE_SERVER_REASONS
+                        and retryable_used < retries_allowed
+                    ):
+                        retryable_used += 1
+                        self.stats.retries += 1
+                        retry_after = getattr(exc, "retry_after_s", None)
+                        delay = (
+                            float(retry_after)
+                            if isinstance(retry_after, (int, float)) and retry_after > 0
+                            else float(self.cfg.retry_backoff_s)
+                        )
+                        time.sleep(min(delay, 5.0))
+                        continue
+                    self.stats.failures += 1
+                    self.stats.last_error = f"{type(exc).__name__}: {exc}"
+                    if retryable and reason in self.RETRYABLE_SERVER_REASONS:
+                        raise PolicyUnavailable(
+                            f"get_action refused without execution after retries: {exc}",
+                            result_unknown=False,
+                        ) from exc
+                    raise PolicyFatal(f"{type(exc).__name__}: {exc}") from exc
+                if isinstance(exc, getattr(dream, "DreamError", ())):
+                    self.stats.failures += 1
+                    self.stats.last_error = f"{type(exc).__name__}: {exc}"
+                    raise PolicyFatal(f"{type(exc).__name__}: {exc}") from exc
                 self.stats.failures += 1
                 self.stats.last_error = f"{type(exc).__name__}: {exc}"
                 raise PolicyFatal(f"{type(exc).__name__}: {exc}") from exc
-        self.stats.failures += 1
-        raise PolicyUnavailable(f"get_action failed after {attempts} attempts: {last_exc}") from last_exc
+
+
+def _fetch_contract_extras(cfg: _settings.Settings, checkpoint: str) -> dict[str, Any]:
+    """Best-effort GET /v1/models for optional action_hz / required_capabilities fields."""
+    base = (cfg.gateway_url or cfg.platform_url or "").rstrip("/")
+    if not base or not cfg.api_key:
+        return {}
+    try:
+        request = urllib.request.Request(
+            base + "/v1/models",
+            headers={
+                "Authorization": f"Bearer {cfg.api_key}",
+                "Accept": "application/json",
+            },
+            method="GET",
+        )
+        with urllib.request.urlopen(request, timeout=1.0) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except Exception:  # noqa: BLE001 - optional contract extras must never block open()
+        return {}
+    if not isinstance(payload, list):
+        return {}
+    for item in payload:
+        if isinstance(item, dict) and item.get("id") == checkpoint:
+            return {
+                key: item[key]
+                for key in ("action_hz", "required_capabilities")
+                if key in item
+            }
+    return {}
 
 
 # Backward-compatible name used by older callers/tests.

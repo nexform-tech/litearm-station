@@ -185,6 +185,25 @@ class ContractResolver:
                 return config
         return None
 
+    def _required_capabilities(self, policy: Any, model: Any) -> list[str]:
+        caps: list[str] = []
+        for value in (
+            getattr(policy, "required_capabilities", ()) if policy is not None else (),
+            getattr(model, "required_capabilities", ()) if model is not None else (),
+        ):
+            if isinstance(value, (list, tuple, set)):
+                for item in value:
+                    if str(item) and str(item) not in caps:
+                        caps.append(str(item))
+        capabilities = getattr(model, "capabilities", None) if model is not None else None
+        if isinstance(capabilities, Mapping):
+            declared = capabilities.get("required_capabilities")
+            if isinstance(declared, (list, tuple, set)):
+                for item in declared:
+                    if str(item) and str(item) not in caps:
+                        caps.append(str(item))
+        return caps
+
     def _required_video_roles(self, policy: Any, model: Any) -> set[str]:
         roles: set[str] = set()
         for value in (
@@ -271,9 +290,18 @@ class ContractResolver:
                     )
             if missing_parts:
                 driver_name = getattr(self.driver, "name", type(self.driver).__name__)
+                required_caps = self._required_capabilities(policy, model)
+                cap_text = (
+                    f" (required_capabilities: {', '.join(required_caps)})" if required_caps else ""
+                )
+                provider_hint = (
+                    f"enable the driver/task perception plugin providing {', '.join(required_caps)}"
+                    if required_caps
+                    else "install/enable the hardware driver plugin or task perception plugin that provides them"
+                )
                 errors.append(
-                    f"missing state part(s) {missing_parts} for driver {driver_name!r}; "
-                    "install/enable the hardware driver plugin that provides them"
+                    f"missing state part(s) {missing_parts}{cap_text} for driver {driver_name!r}; "
+                    f"{provider_hint} (see the model bundle README; litearm-demo-core needs only arm_q/arm_dq)"
                 )
 
         # Video roles.

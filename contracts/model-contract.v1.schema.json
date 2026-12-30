@@ -1,0 +1,192 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nexform.local/contracts/model-contract.v1.schema.json",
+  "title": "model-online /info contract v1",
+  "description": "Authoritative model contract returned by model-online GET /info (config_contract 1 legacy or 2 current). Vendored by platform, inference and station tests with digest checks.",
+  "type": "object",
+  "required": [
+    "model",
+    "engine",
+    "state_parts",
+    "client_state_parts",
+    "session_state_parts",
+    "action_schema",
+    "horizon",
+    "action_hz",
+    "embodiment_config",
+    "required_capabilities",
+    "manifest",
+    "postprocess",
+    "stateless"
+  ],
+  "properties": {
+    "model": {
+      "type": "string",
+      "minLength": 1
+    },
+    "engine": {
+      "type": "object",
+      "required": [
+        "version",
+        "config_contract"
+      ],
+      "properties": {
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "config_contract": {
+          "type": "integer",
+          "enum": [
+            1,
+            2
+          ]
+        },
+        "min_version": {
+          "type": "string",
+          "description": "Minimum engine version required by the bundle manifest."
+        }
+      },
+      "additionalProperties": true
+    },
+    "backend": {
+      "type": "string"
+    },
+    "state_parts": {
+      "$ref": "#/$defs/partWidths"
+    },
+    "client_state_parts": {
+      "$ref": "#/$defs/partWidths"
+    },
+    "session_state_parts": {
+      "$ref": "#/$defs/partWidths"
+    },
+    "action_parts": {
+      "$ref": "#/$defs/partWidths"
+    },
+    "action_schema": {
+      "$ref": "#/$defs/partWidths"
+    },
+    "state_width": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "action_width": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "horizon": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "action_hz": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "embodiment_config": {
+      "type": "object",
+      "required": [
+        "state",
+        "action",
+        "video"
+      ],
+      "properties": {
+        "state": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/span"
+          }
+        },
+        "action": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/span"
+          }
+        },
+        "video": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "required_capabilities": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "manifest": {
+      "type": "object",
+      "required": [
+        "name",
+        "version",
+        "digest"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        },
+        "digest": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "postprocess": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "stateless": {
+      "type": "boolean"
+    },
+    "inputs": {
+      "type": "array"
+    },
+    "outputs": {
+      "type": "array"
+    },
+    "backend_metadata": {
+      "type": "object"
+    },
+    "endpoints": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "$defs": {
+    "partWidths": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 1
+      }
+    },
+    "span": {
+      "type": "array",
+      "prefixItems": [
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "integer",
+          "minimum": 1
+        }
+      ],
+      "minItems": 2,
+      "maxItems": 2
+    }
+  },
+  "additionalProperties": true
+}

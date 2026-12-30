@@ -99,6 +99,7 @@ class LiveViewBridge:
         camera_factory: Callable[[str, CameraConfig], Any] | None = None,
         cameras: Mapping[str, Any] | None = None,
         log: Callable[[str, str], None] | None = None,
+        lease_guard: Callable[[], bool] | None = None,
     ) -> None:
         validate_station_config(cfg)
         self.cfg = cfg
@@ -108,6 +109,7 @@ class LiveViewBridge:
         self._client_factory = client_factory
         self._camera_factory = camera_factory
         self._log_cb = log
+        self._lease_guard = lease_guard
         self.robot_id = (cfg.live.robot_id or device_id or cfg.robot.id).strip()
         self.relay_url = (cfg.live.relay_url or creds.resolved_gateway_url(cfg)).rstrip("/")
         self.model = (cfg.live.model or cfg.policy.checkpoint).strip()
@@ -429,8 +431,26 @@ class LiveViewBridge:
             "joint",
         )
 
+    def _control_allowed(self) -> bool:
+        guard = self._lease_guard
+        if guard is None:
+            return True
+        try:
+            return bool(guard())
+        except Exception:  # noqa: BLE001 - fail closed on guard errors
+            return False
+
     def _on_event(self, event: Any) -> dict[str, Any] | None:
         value = getattr(event, "value", str(event))
+        if value in ("start", "end", "home", "reset", "prompt") and not self._control_allowed():
+            message = "lease not held"
+            self._log("warn", f"live {value} rejected: {message}")
+            return {
+                "ok": False,
+                "message": message,
+                "error": message,
+                "state": self._display_state(),
+            }
         client = self._client
         if value == "start":
             if client is not None:

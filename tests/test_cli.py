@@ -51,8 +51,16 @@ class MockPlatform:
                 path = urlparse(self.path).path
                 if path == "/api/v1/me":
                     self._send(200, {
-                        "key": {"prefix": "lta_test_xx", "scopes": ["devices:read", "devices:write"]},
+                        "key": {
+                            "id": "key_1",
+                            "name": "cli",
+                            "prefix": "lta_test_xx",
+                            "scopes": ["devices:read", "devices:write"],
+                            "expires_at": None,
+                            "created_at": "2026-12-30T00:00:00.000Z",
+                        },
                         "tenant": {"id": "tnt_1", "name": "Demo", "slug": "demo"},
+                        "limits": {"page_size_default": 50, "page_size_max": 100},
                     })
                     return
                 if path == "/api/v1/devices":
@@ -79,9 +87,16 @@ class MockPlatform:
                     existing = next((d for d in platform.devices.values() if d["serial"] == serial), None)
                     device = existing or {
                         "id": f"dev_{len(platform.devices) + 1}",
+                        "name": body.get("name", serial),
                         "serial": serial,
+                        "model": body.get("model", "LiteArm V4"),
                         "status": "OFFLINE",
+                        "last_seen_at": None,
+                        "firmware_version": "",
+                        "sdk_version": "",
+                        "capabilities": body.get("capabilities"),
                         "registered_via": "api_key",
+                        "created_at": "2026-12-30T00:00:00.000Z",
                     }
                     device.update({
                         "name": body.get("name", serial),
@@ -99,12 +114,29 @@ class MockPlatform:
                     device_id = path.split("/")[-2]
                     platform.lease = (device_id, session)
                     self._send(200, {"device_id": device_id, "session_id": session,
-                                     "expires_at": "2026-12-26T00:00:00.000Z"})
+                                     "expires_at": "2026-12-26T00:00:00.000Z",
+                                     "fencing_token": 1})
                     return
                 if path.endswith("/heartbeat"):
                     platform.heartbeats.append(body.get("status"))
                     device_id = path.split("/")[-2]
-                    self._send(200, {"id": device_id, "status": body.get("status", "ONLINE")})
+                    device = platform.devices.get(device_id)
+                    if device is None:
+                        device = {
+                            "id": device_id,
+                            "name": "Arm",
+                            "serial": "S1",
+                            "model": "LiteArm V4",
+                            "status": body.get("status", "ONLINE"),
+                            "last_seen_at": None,
+                            "firmware_version": "",
+                            "sdk_version": "",
+                            "capabilities": None,
+                            "created_at": "2026-12-30T00:00:00.000Z",
+                        }
+                    else:
+                        device = {**device, "status": body.get("status", "ONLINE")}
+                    self._send(200, device)
                     return
                 self._send(404, {"error": {"code": "not_found", "message": "no"}})
 

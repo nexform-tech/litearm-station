@@ -1,4 +1,9 @@
-"""Standard-library HTTP client for the platform machine API (``/api/v1``)."""
+"""Thin adapter over the vendored, OpenAPI-generated platform API client (``/api/v1``).
+
+The HTTP paths, query parameters, request/response schemas and generated models are not
+hand-written here: they come from ``contracts/platform-openapi.json`` and the vendored
+``_vendor/litearm_platform_generated`` package copied from the platform repository.
+"""
 
 from __future__ import annotations
 
@@ -9,6 +14,12 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
+
+from ._vendor.litearm_platform_generated import (
+    GeneratedApiError,
+    GeneratedClient,
+    ModelValidationError,
+)
 
 
 class PlatformApiError(Exception):
@@ -99,22 +110,67 @@ class PlatformClient:
         self.api_key = api_key
         self.timeout = timeout
         self._transport = transport or _urllib_transport
+        self._generated = GeneratedClient(self.base_url, self._send)
+
+    # -- transport adapter ---------------------------------------------------------
+
+    def _send(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+    ) -> tuple[int, bytes, Mapping[str, str]]:
+        request_headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        request_headers.update(headers)
+        response = self._transport(
+            method, url, request_headers, body, self.timeout
+        )
+        return response.status, response.body, response.headers
+
+    def _call(self, operation_id: str, **kwargs: Any) -> Any:
+        try:
+            return self._generated.call(operation_id, **kwargs)
+        except GeneratedApiError as error:
+            retry_after = None
+            for key, value in error.headers.items():
+                if key.lower() == "retry-after":
+                    try:
+                        retry_after = float(value)
+                    except ValueError:
+                        retry_after = None
+            try:
+                payload = json.loads(error.body.decode("utf-8")) if error.body else {}
+                envelope = payload.get("error", {}) if isinstance(payload, dict) else {}
+            except (ValueError, UnicodeDecodeError):
+                envelope = {}
+            raise PlatformApiError(
+                error.status,
+                str(envelope.get("code", "http_error")),
+                str(envelope.get("message", error.body[:300].decode("utf-8", "replace"))),
+                envelope.get("request_id"),
+                envelope.get("details"),
+                retry_after,
+            ) from None
+        except ModelValidationError as error:
+            raise PlatformApiError(
+                502,
+                "invalid_response",
+                f"platform response does not match OpenAPI schema: {error}",
+            ) from None
 
     # -- discovery -----------------------------------------------------------------
 
     def me(self) -> dict[str, Any]:
-        return self._request("GET", "/me")
+        return self._call("me")
 
     def meta(self) -> dict[str, Any]:
-        return self._request("GET", "/meta")
+        return self._call("meta")
 
     # -- devices -------------------------------------------------------------------
 
     def list_devices(self, *, limit: int = 50, cursor: str | None = None) -> dict[str, Any]:
-        query: dict[str, str] = {"limit": str(limit)}
-        if cursor:
-            query["cursor"] = cursor
-        return self._request("GET", f"/devices?{urllib.parse.urlencode(query)}")
+        return self._call("list_devices", query={"limit": limit, "cursor": cursor})
 
     def all_devices(self, *, limit: int = 100) -> list[dict[str, Any]]:
         devices: list[dict[str, Any]] = []
@@ -127,7 +183,7 @@ class PlatformClient:
                 return devices
 
     def get_device(self, device_id: str) -> dict[str, Any]:
-        return self._request("GET", f"/devices/{_quote(device_id)}")
+        return self._call("get_device", path_params={"id": device_id})
 
     def register_device(
         self,
@@ -152,10 +208,10 @@ class PlatformClient:
         if capabilities is not None:
             body["capabilities"] = dict(capabilities)
         headers = {"Idempotency-Key": idempotency_key} if idempotency_key else None
-        return self._request("POST", "/devices/register", json_body=body, headers=headers)
+        return self._call("register_device", json_body=body, headers=headers)
 
     def delete_device(self, device_id: str) -> dict[str, Any]:
-        return self._request("DELETE", f"/devices/{_quote(device_id)}")
+        return self._call("delete_device", path_params={"id": device_id})
 
     def heartbeat(
         self,
@@ -175,7 +231,7 @@ class PlatformClient:
             body["sdk_version"] = sdk_version
         if capabilities is not None:
             body["capabilities"] = dict(capabilities)
-        return self._request("POST", f"/devices/{_quote(device_id)}/heartbeat", json_body=body)
+        return self._call("heartbeat", path_params={"id": device_id}, json_body=body)
 
     def acquire_lease(
         self, device_id: str, session_id: str, *, ttl_seconds: int | None = None
@@ -183,60 +239,11 @@ class PlatformClient:
         body: dict[str, Any] = {"session_id": session_id}
         if ttl_seconds is not None:
             body["ttl_seconds"] = int(ttl_seconds)
-        return self._request("POST", f"/devices/{_quote(device_id)}/lease", json_body=body)
+        return self._call("acquire_lease", path_params={"id": device_id}, json_body=body)
 
     def release_lease(self, device_id: str, session_id: str) -> dict[str, Any]:
-        query = urllib.parse.urlencode({"session_id": session_id})
-        return self._request("DELETE", f"/devices/{_quote(device_id)}/lease?{query}")
-
-    # -- plumbing ------------------------------------------------------------------
-
-    def _headers(self, extra: Mapping[str, str] | None = None) -> dict[str, str]:
-        headers = {"Accept": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-        if extra:
-            headers.update(extra)
-        return headers
-
-    def _request(
-        self,
-        method: str,
-        path: str,
-        *,
-        json_body: Any = None,
-        headers: Mapping[str, str] | None = None,
-    ) -> Any:
-        url = f"{self.base_url}{path}"
-        body = None
-        request_headers = self._headers(headers)
-        if json_body is not None:
-            body = json.dumps(json_body, ensure_ascii=False).encode("utf-8")
-            request_headers["Content-Type"] = "application/json"
-        response = self._transport(method, url, request_headers, body, self.timeout)
-        if 200 <= response.status < 300:
-            return response.json()
-        retry_after = None
-        for key, value in response.headers.items():
-            if key.lower() == "retry-after":
-                try:
-                    retry_after = float(value)
-                except ValueError:
-                    retry_after = None
-        try:
-            payload = response.json()
-            error = payload.get("error", {}) if isinstance(payload, dict) else {}
-        except (ValueError, UnicodeDecodeError):
-            error = {}
-        raise PlatformApiError(
-            response.status,
-            str(error.get("code", "http_error")),
-            str(error.get("message", response.body[:300].decode("utf-8", "replace"))),
-            error.get("request_id"),
-            error.get("details"),
-            retry_after,
+        return self._call(
+            "release_lease",
+            path_params={"id": device_id},
+            query={"session_id": session_id},
         )
-
-
-def _quote(value: str) -> str:
-    return urllib.parse.quote(value, safe="")

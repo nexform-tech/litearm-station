@@ -17,7 +17,9 @@ LITEARM_CHECKPOINT
 LITEARM_POLICY_TIMEOUT_MS
     Per-request timeout passed to the client (default 2000 ms).
 LITEARM_POLICY_RETRIES
-    Retries for retryable errors inside one ``__call__`` (default 2).
+    Retries for explicitly retryable server refusals inside one ``__call__`` (default 0).
+    Timeouts and protocol errors are never retried: the result is unknown, so the
+    controller enters safe stop and resets the session instead.
 LITEARM_DEADLINE_MS
     RTT budget used for deadline-miss accounting (default 20 ms).
 LITEARM_DREAM_CLIENT_PATH
@@ -110,7 +112,7 @@ class Settings:
     execution_horizon: int = 1
     timeout_ms: int = 2000
     strict: bool = True
-    retries: int = 2
+    retries: int = 0
     retry_backoff_s: float = 0.01
     deadline_ms: float = 20.0
     dummy_frame_key: str = "video.dummy"
@@ -125,7 +127,7 @@ class Settings:
             api_key=_env_first("DREAM_API_KEY", "LITEARM_API_KEY"),
             checkpoint=os.environ.get("LITEARM_CHECKPOINT", "").strip() or DEFAULT_CHECKPOINT,
             timeout_ms=_env_int("LITEARM_POLICY_TIMEOUT_MS", 2000),
-            retries=_env_int("LITEARM_POLICY_RETRIES", 2),
+            retries=_env_int("LITEARM_POLICY_RETRIES", 0),
             deadline_ms=_env_float("LITEARM_DEADLINE_MS", 20.0),
         )
         for key, value in overrides.items():

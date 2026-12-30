@@ -10,7 +10,9 @@ separate homes without code changes:
 
 from __future__ import annotations
 
+import math
 import os
+import warnings
 import tempfile
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -248,7 +250,7 @@ class PolicyConfig:
     execution_horizon: int = 1
     timeout_ms: int = 2000
     deadline_ms: float = 20.0
-    retries: int = 2
+    retries: int = 0
     # Optional model contracts used by the generic control loop (B14).  ``observation_schema``
     # describes the observation vector parts; ``action_schema`` declares action part widths.
     observation_schema: dict[str, Any] | None = None
@@ -265,6 +267,9 @@ class PolicyConfig:
     video_max_age_s: float = 0.3
     video_roles: dict[str, str] = field(default_factory=dict)
     require_video_roles: list[str] = field(default_factory=list)
+    # Phase 2: robot-side action postprocess moved from model-online (contract v2):
+    # window mapping, EMA, slew (max_speed), and per-device level_offset.
+    postprocess: dict[str, Any] | None = None
 
 
 @dataclass
@@ -445,6 +450,22 @@ def validate_station_config(cfg: StationConfig) -> None:
     for role in cfg.policy.require_video_roles:
         if not isinstance(role, str) or not role:
             raise ConfigError("policy.require_video_roles must list non-empty role names")
+    _validate_postprocess_config(cfg.policy.postprocess)
+    deprecated_fields = [
+        name
+        for name in ("observation_schema", "action_schema", "embodiment_config")
+        if getattr(cfg.policy, name) is not None
+    ]
+    if deprecated_fields:
+        warnings.warn(
+            "policy."
+            + "/".join(deprecated_fields)
+            + " is deprecated and will be removed after one release cycle: the model contract "
+            "(embodiment_config/action_schema) comes from the platform /v1/models response; "
+            "keep local fixtures only for offline tests",
+            DeprecationWarning,
+            stacklevel=2,
+        )
     for name, arm in cfg.arms.items():
         if (
             not isinstance(arm.home, (list, tuple))
@@ -459,6 +480,69 @@ def validate_station_config(cfg: StationConfig) -> None:
     for name, cam in cfg.cameras.items():
         validate_camera_config(cam, f"cameras.{name}")
     validate_live_config(cfg)
+
+
+def postprocess_in_station_enabled() -> bool:
+    raw = os.environ.get("POSTPROCESS_IN_STATION", "1").strip().lower()
+    return raw not in ("0", "false", "off", "no")
+
+
+def _validate_postprocess_config(post: Any) -> None:
+    if post is None:
+        return
+    if not isinstance(post, Mapping):
+        raise ConfigError("policy.postprocess must be a mapping or null")
+    allowed = {"window", "ema_alpha", "max_speed", "level_offset"}
+    unknown = sorted(set(post) - allowed)
+    if unknown:
+        raise ConfigError(f"policy.postprocess has unknown key(s): {', '.join(unknown)}")
+    window = post.get("window")
+    width: int | None = None
+    if window is not None:
+        if not isinstance(window, Mapping):
+            raise ConfigError("policy.postprocess.window must be a mapping")
+        if set(window) - {"ready", "span"} or "ready" not in window or "span" not in window:
+            raise ConfigError("policy.postprocess.window needs only ready and span")
+        ready = window.get("ready")
+        span = window.get("span")
+        for name, values in (("ready", ready), ("span", span)):
+            if (
+                not isinstance(values, (list, tuple))
+                or not values
+                or not all(
+                    isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+                    for v in values
+                )
+            ):
+                raise ConfigError(
+                    f"policy.postprocess.window.{name} must be a non-empty list of finite numbers"
+                )
+        if len(ready) != len(span):
+            raise ConfigError("policy.postprocess.window.ready and span must have the same length")
+        if any(float(v) <= 0 for v in span):
+            raise ConfigError("policy.postprocess.window.span values must be positive")
+        width = len(ready)
+    if "ema_alpha" in post:
+        alpha = post.get("ema_alpha")
+        if not isinstance(alpha, (int, float)) or isinstance(alpha, bool) or not (0 < float(alpha) <= 1):
+            raise ConfigError("policy.postprocess.ema_alpha must be in (0, 1]")
+    if "max_speed" in post:
+        speed = post.get("max_speed")
+        if not isinstance(speed, (int, float)) or isinstance(speed, bool) or not (0 < float(speed) <= 5):
+            raise ConfigError("policy.postprocess.max_speed must be in (0, 5]")
+    if "level_offset" in post:
+        offset = post.get("level_offset")
+        if (
+            not isinstance(offset, (list, tuple))
+            or not offset
+            or not all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+                for v in offset
+            )
+        ):
+            raise ConfigError("policy.postprocess.level_offset must be a non-empty list of finite numbers")
+        if width is not None and len(offset) != width:
+            raise ConfigError("policy.postprocess.level_offset length must match window.ready")
 
 
 def expected_joint_count(embodiment: str | None, fallback: int = 7) -> int:
@@ -634,13 +718,28 @@ def capabilities(cfg: StationConfig) -> dict[str, Any]:
     return caps
 
 
+def resolve_urls(creds: Credentials, cfg: StationConfig | None = None) -> dict[str, str]:
+    """Single source of truth for control-plane / gateway / data-plane URLs.
+
+    ``DREAM_API_URL`` is the inference gateway URL (the DreamLabs client resolves
+    ``/v1/models``, ``/v1/get_action`` and Live View from it), never the Next.js
+    control plane.
+    """
+    return {
+        "api_url": creds.resolved_api_url(cfg),
+        "gateway_url": creds.resolved_gateway_url(cfg),
+        "data_url": creds.resolved_data_url(cfg),
+    }
+
+
 def build_policy_settings(cfg: StationConfig, creds: Credentials):
     """Build the inference ``Settings`` from station config + credentials."""
     from .settings import Settings
 
-    api_url = creds.resolved_api_url(cfg)
-    gateway = creds.resolved_gateway_url(cfg)
-    data = creds.resolved_data_url(cfg)
+    urls = resolve_urls(creds, cfg)
+    api_url = urls["api_url"]
+    gateway = urls["gateway_url"]
+    data = urls["data_url"]
     # The DreamLabs client resolves /v1/models and the Live View link from DREAM_API_URL;
     # in this deployment both live on the inference gateway (same host as /v1/get_action).
     return Settings(
@@ -659,9 +758,10 @@ def build_policy_settings(cfg: StationConfig, creds: Credentials):
 
 def apply_credentials_to_env(creds: Credentials, cfg: StationConfig | None = None) -> None:
     """Export LITEARM_* and DREAM_* variables for child processes and the policy client."""
-    api_url = creds.resolved_api_url(cfg)
-    gateway = creds.resolved_gateway_url(cfg)
-    data = creds.resolved_data_url(cfg)
+    urls = resolve_urls(creds, cfg)
+    api_url = urls["api_url"]
+    gateway = urls["gateway_url"]
+    data = urls["data_url"]
     os.environ["LITEARM_API_URL"] = api_url
     os.environ["LITEARM_GATEWAY_URL"] = gateway
     os.environ["LITEARM_DATA_URL"] = data
@@ -671,6 +771,6 @@ def apply_credentials_to_env(creds: Credentials, cfg: StationConfig | None = Non
     if creds.api_key:
         os.environ["LITEARM_API_KEY"] = creds.api_key
         os.environ["DREAM_API_KEY"] = creds.api_key
-    os.environ["DREAM_API_URL"] = api_url
+    os.environ["DREAM_API_URL"] = gateway
     os.environ["DREAM_GATEWAY_URL"] = gateway
     os.environ["DREAM_DATA_URL"] = data

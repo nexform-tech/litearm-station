@@ -56,6 +56,12 @@ class ControlConfig:
     chunk_decelerate_s: float = 0.5
     chunk_timeout_s: float = 1.0
     chunk_refresh_fraction: float = 0.25
+    # Phase 2 robot-side postprocess (replaces model-online ema_window):
+    # window -> EMA -> slew -> level_offset -> hard limits.
+    postprocess_ready: tuple[float, ...] | None = None
+    postprocess_span: tuple[float, ...] | None = None
+    postprocess_max_speed: float | None = None
+    postprocess_level_offset: tuple[float, ...] = ()
 
 
 @dataclass
@@ -67,6 +73,7 @@ class StepResult:
     reason: str = ""
     policy_error: str = ""
     chunk_phase: str = ""
+    result_unknown: bool = False
 
 
 class StationController:
@@ -143,6 +150,34 @@ class StationController:
         self.ema_alpha = float(cfg.ema_alpha)
         if not 0 < self.ema_alpha <= 1.0:
             raise SafetyError(f"ema_alpha must be in (0, 1], got {self.ema_alpha}")
+        ready_raw = getattr(cfg, "postprocess_ready", None)
+        span_raw = getattr(cfg, "postprocess_span", None)
+        if (ready_raw is None) != (span_raw is None):
+            raise SafetyError("postprocess window needs both ready and span")
+        self.postprocess_ready = None if ready_raw is None else np.asarray(ready_raw, dtype=np.float64)
+        self.postprocess_span = None if span_raw is None else np.asarray(span_raw, dtype=np.float64)
+        if self.postprocess_ready is not None:
+            if self.postprocess_ready.shape != (self.action_dim,) or self.postprocess_span.shape != (self.action_dim,):
+                raise SafetyError(
+                    f"postprocess window width must match action_dim {self.action_dim}"
+                )
+            if np.any(self.postprocess_span <= 0):
+                raise SafetyError("postprocess span values must be positive")
+        self.postprocess_max_speed = (
+            float(cfg.postprocess_max_speed)
+            if getattr(cfg, "postprocess_max_speed", None) is not None
+            else None
+        )
+        if self.postprocess_max_speed is not None and not 0 < self.postprocess_max_speed <= 5.0:
+            raise SafetyError(
+                f"postprocess max_speed must be in (0, 5], got {self.postprocess_max_speed}"
+            )
+        offset_raw = getattr(cfg, "postprocess_level_offset", ()) or ()
+        self.postprocess_level_offset = np.asarray(offset_raw, dtype=np.float64)
+        if self.postprocess_level_offset.size not in (0, self.action_dim):
+            raise SafetyError(
+                f"postprocess level_offset width must match action_dim {self.action_dim}"
+            )
         self._filtered_target = self.ready.copy()
         self.chunk_player = ChunkPlayer(
             ChunkConfig(
@@ -158,6 +193,7 @@ class StationController:
         self.reason = ""
         self.target = self.ready.copy()
         self.last_contract_action = np.zeros(self.action_dim, dtype=np.float64)
+        self.last_action_feedback = self.ready.copy()
         self.last_tick: float | None = None
         self.last_command: float | None = None
         self.policy_starve = 0
@@ -177,6 +213,7 @@ class StationController:
         self._filtered_target = self.ready.copy()
         self.target = self.ready.copy()
         self.last_contract_action[:] = 0.0
+        self.last_action_feedback = self.ready.copy()
 
     def _adopt_policy_task(self, policy: Any) -> None:
         """Uses the model's ``embodiment_config`` state parts for observation assembly."""
@@ -319,6 +356,7 @@ class StationController:
             self.driver.ramp_to(self.ready[: self.joint_count], max_vel=vel)
         self.target = self.ready.copy()
         self._filtered_target = self.ready.copy()
+        self.last_action_feedback = self.ready.copy()
         self.chunk_player.reset()
         self.last_contract_action[:] = 0.0
         self.state = StationState.IDLE
@@ -327,6 +365,7 @@ class StationController:
     def reset(self) -> None:
         self._filtered_target = self.ready.copy()
         self.target = self.ready.copy()
+        self.last_action_feedback = self.ready.copy()
         self.chunk_player.reset()
         self.last_contract_action[:] = 0.0
         self.state = StationState.IDLE
@@ -392,19 +431,39 @@ class StationController:
             )
         self.last_contract_action = row.copy()
 
+        # Phase 2 station postprocess (contract v2): the model output is already scaled/clipped
+        # by model-online; the robot applies window -> EMA -> slew -> level_offset -> limits.
+        lower = upper = None
+        if self.postprocess_ready is not None and self.postprocess_span is not None:
+            lower = self.postprocess_ready - self.postprocess_span
+            upper = self.postprocess_ready + self.postprocess_span
+            target = (row + 1.0) * 0.5 * (upper - lower) + lower
+        else:
+            target = row.copy()
+
         # Generic optional low-pass filter (alpha=1.0 is a pass-through).
         if self.ema_alpha < 1.0:
             filtered = self.ema_alpha * target + (1.0 - self.ema_alpha) * self._filtered_target
+            if lower is not None and upper is not None:
+                filtered = np.clip(filtered, lower, upper)
             self._filtered_target = filtered
         else:
             filtered = target
+            if lower is not None and upper is not None:
+                filtered = np.clip(filtered, lower, upper)
+        speed_cap = float(self.cfg.max_speed)
+        if self.postprocess_max_speed is not None:
+            speed_cap = min(speed_cap, self.postprocess_max_speed)
         rate = (
             self.dt
-            * np.minimum(float(self.cfg.max_speed), self.max_velocities)
+            * np.minimum(speed_cap, self.max_velocities)
             * max(0.0, float(speed_scale))
         )
         slewed = slew_limit(self.target, filtered, rate)
+        if self.postprocess_level_offset.size:
+            slewed = slewed - self.postprocess_level_offset
         self.target = clamp_target(slewed, self.limits)
+        self.last_action_feedback = self.target.copy()
         if hasattr(self.driver, "write_actuation"):
             self.driver.write_actuation(self.target, now=now)
         else:  # pragma: no cover - legacy driver without actuator API
@@ -424,6 +483,7 @@ class StationController:
             self.driver.write_actuation(self.ready, now=now)
         self.target = self.ready.copy()
         self._filtered_target = self.ready.copy()
+        self.last_action_feedback = self.ready.copy()
         self.last_contract_action[:] = 0.0
         self.last_tick = now
         self.last_command = now
@@ -443,12 +503,18 @@ class StationController:
             if hasattr(self.task, "required_parts")
             else {name: 0 for name in self.task.required_state_parts()}
         )
+        provided = dict(observations or {})
+        if "last_action" in required and provided.get("last_action") is None:
+            width = int(required["last_action"]) or self.action_dim
+            feedback = self.last_action_feedback
+            if width <= feedback.size:
+                provided["last_action"] = feedback[:width].copy()
         values = self.state_resolver.read(
             required,
             now=now,
             pos=pos,
             vel=vel,
-            observations=observations,
+            observations=provided,
         )
         obs = self.task.build_obs(observations=values)
         if obs is None:
@@ -568,6 +634,25 @@ class StationController:
             raw = self.policy(obs)
             raw_arr = np.asarray(raw, dtype=np.float64)
         except PolicyUnavailable as exc:
+            if getattr(exc, "result_unknown", False):
+                # Timeout / protocol loss: the action may have executed upstream. Never
+                # reuse the old observation or retry; stop safely and reset the session.
+                self.policy_errors += 1
+                self.emergency_stop(f"policy result unknown: {exc}")
+                reset = getattr(self.policy, "reset_episode", None)
+                if callable(reset):
+                    try:
+                        reset()
+                    except Exception:  # noqa: BLE001 - reset is best effort after safe stop
+                        pass
+                self.last_command = now
+                return StepResult(
+                    state=self.state.value,
+                    target=self.target.copy(),
+                    reason=self.reason,
+                    policy_error=str(exc),
+                    result_unknown=True,
+                )
             if self.chunk_player.active():
                 sample = self.chunk_player.sample(now)
                 self.policy_errors += 1

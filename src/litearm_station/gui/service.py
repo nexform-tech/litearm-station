@@ -65,16 +65,31 @@ CHECKPOINT_MAX_CHARS = 128
 
 def control_config(cfg: StationConfig, arm_cfg: Any = None, joint_count: int = 7) -> ControlConfig:
     """Generic control-loop timing/safety config."""
+    from ..config import postprocess_in_station_enabled
+
+    post = cfg.policy.postprocess if postprocess_in_station_enabled() else None
+    post = post if isinstance(post, Mapping) else {}
+    window = post.get("window") if isinstance(post.get("window"), Mapping) else {}
+    ready = window.get("ready") if window else None
+    span = window.get("span") if window else None
+    ema_alpha = float(post.get("ema_alpha", getattr(cfg.station, "control_ema_alpha", 1.0)))
+    offset = post.get("level_offset") or ()
     return ControlConfig(
         control_hz=cfg.station.control_hz,
         max_speed=cfg.station.max_speed,
-        ema_alpha=float(getattr(cfg.station, "control_ema_alpha", 1.0)),
+        ema_alpha=ema_alpha,
         watchdog_timeout_s=cfg.station.watchdog_timeout_s,
         safe_stop=cfg.station.safe_stop,
         policy_action_hz=cfg.policy.action_hz,
         chunk_hold_s=cfg.policy.chunk_hold_s,
         chunk_decelerate_s=cfg.policy.chunk_decelerate_s,
         chunk_timeout_s=cfg.policy.chunk_timeout_s,
+        postprocess_ready=tuple(float(v) for v in ready) if ready is not None else None,
+        postprocess_span=tuple(float(v) for v in span) if span is not None else None,
+        postprocess_max_speed=(
+            float(post["max_speed"]) if post.get("max_speed") is not None else None
+        ),
+        postprocess_level_offset=tuple(float(v) for v in offset),
     )
 
 
@@ -601,6 +616,28 @@ class StationService:
             lock.release()
             raise
 
+    def _remote_control_allowed(self) -> bool:
+        """Remote Live View control requires a live, unexpired lease and no safe-stop."""
+        if self.local:
+            return True
+        link = self._link
+        if link is None or not getattr(link, "connected", False):
+            return False
+        last = getattr(link, "last_success_at", None)
+        if last is None:
+            return False
+        clock = getattr(link, "clock", None)
+        now = clock() if callable(clock) else time.monotonic()
+        if now - float(last) > float(self.cfg.station.lease_ttl_s):
+            return False
+        controller = self._controller
+        if controller is not None and controller.state in (
+            StationState.SAFE_STOP,
+            StationState.ERROR,
+        ):
+            return False
+        return True
+
     def _live_enabled_effective(self) -> bool:
         if self.live_enabled is not None:
             return bool(self.live_enabled)
@@ -628,6 +665,7 @@ class StationService:
                     device_id=self.cfg.robot.id,
                     command_handler=self.command,
                     log=lambda level, msg: self._log(level, msg, category=self.log_category),
+                    lease_guard=self._remote_control_allowed,
                 )
             bridge.start()
             self.live = bridge

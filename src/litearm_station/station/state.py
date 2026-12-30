@@ -163,6 +163,9 @@ class StateResolver:
 
     def available_parts(self) -> dict[str, int]:
         merged = core_part_widths(self.actuation)
+        # Phase 2: the controller feeds back the last actuation target actually written.
+        if self.actuation:
+            merged.setdefault("last_action", len(self.actuation))
         for name, width in self._driver_local_parts().items():
             if name not in merged:
                 merged[name] = width

@@ -49,13 +49,23 @@ litearm --help >/dev/null
 
 设备绑定只在客户端显式执行（`litearm setup` 或 GUI 设备页按钮），客户端启动/重启只做租约和心跳，不会重新注册设备：
 
-1. 在平台网页创建带 `devices:write` 权限的 API Key。
+1. 在平台网页创建带 `devices:write` 权限的 API Key（仅用于注册/换绑/轮换设备凭据）。
 2. 执行 `litearm auth login --api-key ... --api-url ...` 保存凭据。
 3. 执行 `litearm setup --serial <稳定序列号> --name ...`，或在 GUI 设备页点击“保存并绑定 / 更新绑定信息”。
+4. 首次绑定/接管设备时，注册响应一次性返回 `device_token`（`lta_dev_...`，含
+   `devices:read/write`、`models:read`、`inference:invoke`、`live:connect`）。运行期心跳、租约、
+   推理 `/v1/get_action`、`/v1/models` 与 Live View 使用该设备凭据：执行
+   `litearm auth login --api-key <device_token> --api-url ...` 保存。
+   兼容旧版没有 `device_token` 的部署时，同一把平台 Key 必须同时具备
+   `devices:write` + `models:read` + `inference:invoke` + `live:connect`。
 
 - serial 是设备在租户内的唯一标识，真机请使用稳定的硬件序列号；更改 serial 会被平台当作新设备。
 - 重复绑定只更新设备快照（名称、型号、固件/SDK 版本、能力）并保持设备 ID 与首次绑定时间不变。
-- 更换平台 API Key：在平台创建新 Key → 客户端 `litearm auth login` 保存新 Key → 在 GUI 设备页点击“更新绑定信息 / 更换平台密钥”（或重新执行 `litearm setup` 同一 serial）。平台只更新当前绑定密钥，首次绑定时间不变。
+- 更换平台 API Key：绑定密钥之间不能静默换绑（其他同租户 Key 重新注册同一 serial 会被平台 409
+  `device_already_bound` 拒绝并写入审计）。请使用当前绑定 Key 或平台管理员调用
+  `POST /api/v1/devices/{id}/credentials/rotate` 轮换设备凭据（旧 `lta_dev_` token 立即吊销，平台
+  inference 缓存 TTL 为 5s），或 `DELETE /api/v1/devices/{id}/credentials` 解绑后再用新 Key 注册。
+  同一绑定 Key 重复注册只更新设备快照并保持设备 ID 与首次绑定时间不变。
 - 客户端注册不发送随机 `Idempotency-Key`，依赖平台按租户 + serial 的幂等 upsert；避免更换 Key 后命中旧请求缓存而跳过密钥更新。
 - GUI 列表中的“设为当前控制设备”（`/api/devices/bind`）只写本地 `station.yaml` 并重启服务，不会在平台创建或修改绑定。
 
@@ -72,3 +82,43 @@ litearm --help >/dev/null
 **`LiteArm SDK (litearm) is not installed`**
 
 在仓库根目录运行 `make sdk` 安装钉住版本的 SDK submodule。
+
+
+## 超时语义与安全停机
+
+- `policy.retries` 默认 `0`，只作用于明确“未执行”的可重试拒绝（`pool_warming` / `rate_limited` /
+  `queue_timeout` / `pool_full` 且 `retryable=true`）。
+- `get_action` 超时或协议错误（结果未知）**绝不重试**：控制循环立即进入安全停机（`station.safe_stop`）
+  并调用 `reset_episode()` 清理会话；恢复需显式重新 `start`/重启控制。避免重复执行动作与重复计费。
+
+## 任务/感知状态插件（`ball_state` 等）
+
+核心 `StateResolver` 只提供本体状态（`arm_q`、`arm_dq` 等）。任务相关观测（例如乒乓模型的
+`ball_pos`/`ball_vel`，能力名 `ball_state`）由驱动或任务感知插件实现
+`local_state_parts()` / `read_local_state_parts()` 提供；模型包 `manifest.json` 的
+`required_capabilities` 声明缺失能力。preflight 缺少 part 时会列出能力和修复建议。开箱验证请用
+`litearm-demo-core`（只依赖 `arm_q`/`arm_dq`）。
+
+
+## 动作后处理与 last_action（Phase 2）
+
+contract v2 模型包（如 `litearm-pingpong-v3-7750`）不再由 model-online 做机械臂后处理，请在
+`station.yaml` 配置：
+
+```yaml
+policy:
+  postprocess:
+    window: {ready: [...], span: [...]}   # 模型归一化输出 [-1,1] -> 关节窗口
+    ema_alpha: 0.3
+    max_speed: 1.0
+    level_offset: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]  # 每台设备现场标定
+```
+
+执行顺序：模型侧 scale/clip → window → EMA → slew → 减 `level_offset` → 关节限位 → 写入驱动；
+`last_action` 反馈为上一拍实际写入驱动的目标。`POSTPROCESS_IN_STATION=off` 可临时回退旧 v1 服务端
+后处理链路。参数初值见模型包 `manifest.json` 的 `postprocess.station_postprocess`。
+
+
+> 废弃说明：`policy.observation_schema` / `policy.action_schema` / `policy.embodiment_config`
+> 作为契约回退字段已标记废弃（加载时输出 `DeprecationWarning`），将在下一个发布周期后移除；
+> 运行期契约以平台 `GET /api/v1/models` 返回的 `embodiment_config` 为准，本地字段仅保留给离线测试 fixture。
