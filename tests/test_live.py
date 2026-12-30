@@ -640,6 +640,61 @@ class ServiceLiveAndBallTest(unittest.TestCase):
             service.shutdown()
         self.assertTrue(created[0].closed)
 
+    def test_live_starts_before_arm_and_keeps_publishing_arm_offline(self) -> None:
+        cfg = self._cfg()
+        cfg.driver.mode = "real"
+        cfg.driver.plugin = ""
+        cfg.cameras["top"] = CameraConfig(device="/dev/video0", role="top", type="fake")
+        creds = Credentials(api_key="lta_key", api_url="http://localhost:3000")
+
+        class BrokenDriver(FakeArmDriver):
+            def open(self) -> None:
+                raise RuntimeError("serial port missing")
+
+            def close(self) -> None:
+                return None
+
+        created: list[FakeBridge] = []
+
+        def factory(service):
+            bridge = FakeBridge(service)
+            created.append(bridge)
+            return bridge
+
+        service = StationService(
+            cfg,
+            creds,
+            client=FakePlatformClient(),
+            driver=BrokenDriver(),
+            policy_factory=lambda: (lambda obs: np.zeros(7)),
+            live_enabled=True,
+            live_bridge_factory=factory,
+        )
+        service.start()
+        try:
+            self.assertEqual(len(created), 1)
+            self.assertIs(service.live, created[0])
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline and not created[0].updates:
+                time.sleep(0.01)
+            self.assertTrue(created[0].updates)
+            self.assertEqual(created[0].updates[-1]["status"], "idle")
+            self.assertIn("arm", created[0].updates[-1]["error"])
+            res = service.command("start")
+            self.assertFalse(res["ok"])
+            self.assertIn("serial port missing", res["message"])
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                last = created[0].updates[-1]["error"] or ""
+                if "serial port missing" in last:
+                    break
+                time.sleep(0.01)
+            self.assertIn("serial port missing", created[0].updates[-1]["error"])
+            self.assertTrue(service.snapshot()["platform"]["online"])
+        finally:
+            service.shutdown()
+        self.assertTrue(created[0].closed)
+
     def test_live_bridge_failure_does_not_block_start(self) -> None:
         cfg = self._cfg()
         creds = Credentials(api_key="lta_key", api_url="http://localhost:3000")

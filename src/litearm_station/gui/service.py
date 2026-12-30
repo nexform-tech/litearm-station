@@ -392,6 +392,80 @@ class StationService:
         self._camera_manager: CameraManager | None = None
         self._actuation: tuple[Any, ...] = ()
         self._contract_warnings: list[str] = []
+        self._arm_error = ""
+        self._platform_disconnect_reason = ""
+        self._last_caps_arm_state = ""
+
+    def _arm_status(self, driver: Any = None) -> dict[str, Any]:
+        drv = self._drv if driver is None else driver
+        controller = self._controller
+        if drv is None:
+            return {
+                "connected": False,
+                "state": "error" if self._arm_error else "offline",
+                "enabled": False,
+                "error": self._arm_error,
+                "driver": resolve_driver_plugin(self.cfg.driver),
+            }
+        if controller is not None:
+            state = controller.state.value
+            error = (
+                controller.reason
+                if controller.state == StationState.ERROR and controller.reason
+                else self._arm_error
+            )
+        else:
+            state = "error" if self._arm_error else "idle"
+            error = self._arm_error
+        return {
+            "connected": True,
+            "state": state,
+            "enabled": bool(self._open_driver),
+            "error": error or "",
+            "driver": getattr(drv, "name", resolve_driver_plugin(self.cfg.driver)),
+        }
+
+    def _camera_status(self) -> dict[str, Any]:
+        errors: dict[str, str] = {}
+        live = self.live
+        if live is not None:
+            try:
+                errors = dict(live.stats().get("camera_errors") or {})
+            except Exception:  # noqa: BLE001
+                errors = {}
+        return {
+            name: {
+                "type": getattr(cam, "type", "") or "auto",
+                "role": getattr(cam, "role", "") or "",
+                "device": getattr(cam, "device", "") or "",
+                "error": errors.get(name, ""),
+            }
+            for name, cam in self.cfg.cameras.items()
+        }
+
+    def _update_link_capabilities(self) -> None:
+        link = self._link
+        if link is None:
+            return
+        try:
+            link.capabilities = self._runtime_capabilities()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _sync_live_arm_state(self) -> None:
+        live = self.live
+        if live is None:
+            return
+        if self._controller is not None:
+            return
+        try:
+            live.update_robot(
+                status="idle",
+                joints=None,
+                error=self._arm_error or "机械臂未连接/未使能 (arm offline)",
+            )
+        except Exception:  # noqa: BLE001 - Live View never affects station lifecycle
+            pass
 
     def _runtime_capabilities(self, driver: Any = None) -> dict[str, Any]:
         caps = capabilities(self.cfg)
@@ -420,6 +494,11 @@ class StationService:
                 caps["camera_sources"] = manager.camera_sources()
             except Exception:  # noqa: BLE001
                 pass
+        arm = self._arm_status(drv)
+        caps["arm"] = arm
+        caps["arm_connected"] = bool(arm.get("connected"))
+        caps["arm_state"] = str(arm.get("state") or "")
+        caps["camera_status"] = self._camera_status()
         return caps
 
     # -- logging -------------------------------------------------------------------
@@ -464,40 +543,27 @@ class StationService:
     def note_error(self, message: str) -> None:
         self._start_error = str(message)
 
-    def start(self, *, autostart: bool = False) -> "StationService":
-        from ..station.runner import LocalLock  # lazy: runner imports this module
+    def _open_driver_and_controller(self) -> StationController:
+        """Open the arm driver on demand and build the controller for a start request.
 
-        if self._started:
-            return self
-        apply_credentials_to_env(self.creds, self.cfg)
-        device_id = self.cfg.robot.id
-        if not device_id:
-            if self.local or resolve_driver_plugin(self.cfg.driver) == "fake":
-                device_id = "local"
-            else:
-                raise RunnerError("robot.id is missing; run `litearm setup` to register the device first")
-        if not self.local and not self.dry_run and resolve_driver_plugin(self.cfg.driver) != "fake":
-            if not (self.creds.api_key and self.cfg.robot.id):
-                raise RunnerError(
-                    "platform credentials/device registration required for the "
-                    f"{resolve_driver_plugin(self.cfg.driver)!r} driver (login + setup, or pass --local)"
-                )
-        session_id = f"{self.session_prefix}-{uuid.uuid4().hex}"
-        lock = LocalLock(device_id)
-        lock.acquire(session_id, device_id)
-        unknown_cameras = sorted(
-            {cam.type for cam in self.cfg.cameras.values() if cam.type and cam.type not in available_camera_types()}
-        )
-        if unknown_cameras:
-            raise RunnerError(
-                f"unknown camera type(s) {unknown_cameras}; available: {', '.join(available_camera_types())}. "
-                "Install the driver plugin that provides the camera type."
-            )
+        Platform link/heartbeat and camera/Live View run independently; a failed arm
+        open only blocks motion and leaves the station online.
+        """
+        if self._controller is not None:
+            return self._controller
         drv = self._driver_override or create_driver(self.cfg, read_only=self.dry_run)
-        open_driver = False
         try:
             drv.open()
-            open_driver = True
+        except Exception as exc:
+            try:
+                drv.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._arm_error = f"机械臂未连接/未使能 (arm not ready): {exc}"
+            self._update_link_capabilities()
+            self._sync_live_arm_state()
+            raise RunnerError(self._arm_error) from exc
+        try:
             arm_cfg = getattr(drv, "_arm_cfg", None)
             _, arm = self.cfg.primary_arm()
             actuation = tuple(drv.actuation_spec())
@@ -507,8 +573,6 @@ class StationService:
                 drv, actuation, arm.home, gripper_home=getattr(arm, "gripper_home", None)
             )
             joint_count = sum(1 for a in actuation if getattr(a, "kind", "joint") == "joint")
-            self._actuation = actuation
-            camera_manager = CameraManager(self.cfg, driver=drv, background=True)
             state_resolver = StateResolver(drv, actuation=actuation)
             for warning in state_resolver.load_warnings:
                 self._log("warn", warning)
@@ -537,9 +601,120 @@ class StationService:
                 actuation_spec=actuation,
                 action_schema=self.cfg.policy.action_schema,
             )
+        except BaseException:
+            try:
+                drv.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        if self._camera_manager is not None:
+            self._camera_manager.driver = drv
+        with self._state_lock:
+            self._q = np.zeros(len(actuation), dtype=np.float64)
+            self._dq = np.zeros(len(actuation), dtype=np.float64)
+            self._target = np.asarray(ready, dtype=np.float64).copy()
+        self._drv = drv
+        self._open_driver = True
+        self._actuation = actuation
+        self._state = state_resolver
+        self._ctrl_cfg = ctrl_cfg
+        self._controller = controller
+        self._arm_error = ""
+        live = self.live
+        if live is not None:
+            try:
+                live.driver = drv
+            except Exception:  # noqa: BLE001
+                pass
+            self._sync_live_arm_state()
+        self._update_link_capabilities()
+        self._log(
+            "info",
+            f"arm connected: driver={getattr(drv, 'name', resolve_driver_plugin(self.cfg.driver))} "
+            f"actuators={len(actuation)}",
+        )
+        return controller
 
-            link = None
-            platform_error = ""
+    def _on_platform_disconnect(self, reason: str) -> None:
+        message = f"platform disconnect: {reason}"
+        self._platform_disconnect_reason = str(reason)
+        controller = self._controller
+        if controller is not None:
+            controller.emergency_stop(message)
+        else:
+            self._log("warn", f"{message} (arm not connected)")
+
+    def start(self, *, autostart: bool = False) -> "StationService":
+        from ..station.runner import LocalLock  # lazy: runner imports this module
+
+        if self._started:
+            return self
+        apply_credentials_to_env(self.creds, self.cfg)
+        device_id = self.cfg.robot.id
+        if not device_id:
+            if self.local or resolve_driver_plugin(self.cfg.driver) == "fake":
+                device_id = "local"
+            else:
+                raise RunnerError("robot.id is missing; run `litearm setup` to register the device first")
+        if not self.local and not self.dry_run and resolve_driver_plugin(self.cfg.driver) != "fake":
+            if not (self.creds.api_key and self.cfg.robot.id):
+                raise RunnerError(
+                    "platform credentials/device registration required for the "
+                    f"{resolve_driver_plugin(self.cfg.driver)!r} driver (login + setup, or pass --local)"
+                )
+        session_id = f"{self.session_prefix}-{uuid.uuid4().hex}"
+        lock = LocalLock(device_id)
+        lock.acquire(session_id, device_id)
+        unknown_cameras = sorted(
+            {cam.type for cam in self.cfg.cameras.values() if cam.type and cam.type not in available_camera_types()}
+        )
+        if unknown_cameras:
+            lock.release()
+            raise RunnerError(
+                f"unknown camera type(s) {unknown_cameras}; available: {', '.join(available_camera_types())}. "
+                "Install the driver plugin that provides the camera type."
+            )
+
+        camera_manager = CameraManager(self.cfg, driver=None, background=True)
+        # Fake driver and dry-run stay eager (no hardware side effects); real hardware
+        # drivers are opened lazily on the first start command.
+        eager = self.dry_run or resolve_driver_plugin(self.cfg.driver) == "fake"
+        link: PlatformLink | None = None
+        platform_error = ""
+        open_driver = False
+        drv: Any = None
+        try:
+            with self._cmd_lock:
+                self._lock = lock
+                self._session_id = session_id
+                self._camera_manager = camera_manager
+                self._link = None
+                self._policy = None
+                self._policy_selection = None
+                self._platform_error = ""
+                self._exit_code = 0
+                self._start_error = ""
+                self._arm_error = ""
+                self._platform_disconnect_reason = ""
+                self._last_caps_arm_state = ""
+                self._contract_warnings = []
+                self._drv = None
+                self._controller = None
+                self._ctrl_cfg = None
+                self._state = None
+                self._actuation = ()
+                self._open_driver = False
+                _, arm_cfg_default = self.cfg.primary_arm()
+                home = np.asarray(arm_cfg_default.home, dtype=np.float64)
+                self._q = np.zeros(len(home), dtype=np.float64)
+                self._dq = np.zeros(len(home), dtype=np.float64)
+                self._target = home.copy()
+
+            if eager:
+                self._open_driver_and_controller()
+                drv = self._drv
+                open_driver = self._open_driver
+
             if not self.local and not self.dry_run and self.creds.api_key and self.cfg.robot.id:
                 api = make_client(self.cfg, self.creds, self.client)
                 link = PlatformLink(
@@ -554,8 +729,8 @@ class StationService:
                     status="ONLINE",
                     firmware_version=self.cfg.robot.firmware_version,
                     sdk_version=self.cfg.robot.sdk_version,
-                    capabilities=self._runtime_capabilities(drv),
-                    on_disconnect=lambda reason: controller.emergency_stop(f"platform disconnect: {reason}"),
+                    capabilities=self._runtime_capabilities(),
+                    on_disconnect=self._on_platform_disconnect,
                 )
                 try:
                     link.acquire()
@@ -575,45 +750,45 @@ class StationService:
                 platform_error = "device is not registered; finish setup on the devices page"
 
             with self._cmd_lock:
-                self._lock = lock
-                self._session_id = session_id
-                self._drv = drv
-                self._open_driver = open_driver
-                self._controller = controller
-                self._ctrl_cfg = ctrl_cfg
-                self._state = state_resolver
-                self._camera_manager = camera_manager
                 self._link = link
-                self._policy = None
-                self._policy_selection = None
                 self._platform_error = platform_error
-                self._exit_code = 0
-                self._start_error = ""
                 self._stop_event = threading.Event()
-                self._q = np.zeros(len(actuation), dtype=np.float64)
-                self._dq = np.zeros(len(actuation), dtype=np.float64)
-                self._target = ready.copy()
                 self._started = True
-                if autostart:
-                    self.command("start")
                 thread = threading.Thread(target=self._loop, name="station-control", daemon=True)
                 self._thread = thread
                 thread.start()
+                if autostart:
+                    res = self.command("start")
+                    if not res.get("ok"):
+                        self._log("warn", f"autostart failed: {res.get('message', 'start refused')}")
             self._start_live()
             return self
         except BaseException:
-            cam_local = locals().get("camera_manager")
-            if cam_local is not None:
-                try:
-                    cam_local.close()
-                except Exception:  # noqa: BLE001
-                    pass
-            if open_driver:
+            try:
+                camera_manager.close()
+            except Exception:  # noqa: BLE001
+                pass
+            if open_driver and drv is not None:
                 try:
                     drv.close()
                 except Exception:  # noqa: BLE001
                     pass
-            lock.release()
+            with self._cmd_lock:
+                self._started = False
+                self._thread = None
+                self._stop_event = threading.Event()
+                self._link = None
+                self._drv = None
+                self._controller = None
+                self._camera_manager = None
+                self._state = None
+                self._actuation = ()
+                self._lock = None
+                self._open_driver = False
+            try:
+                lock.release()
+            except Exception:  # noqa: BLE001
+                pass
             raise
 
     def _remote_control_allowed(self) -> bool:
@@ -775,6 +950,9 @@ class StationService:
             self._state = None
             self._camera_manager = None
             self._actuation = ()
+            self._arm_error = ""
+            self._platform_disconnect_reason = ""
+            self._last_caps_arm_state = ""
             return result
 
     def restart(self, *, autostart: bool = False) -> "StationService":
@@ -820,16 +998,48 @@ class StationService:
             self._log("warn", f"{action} rejected: {message}")
             return {"ok": False, "action": action, "state": self.state_value, "message": message}
         with self._cmd_lock:
+            if action == "start":
+                if self._controller is None:
+                    guard = self._start_guard_message()
+                    if guard is not None:
+                        self._log("warn", guard)
+                        return {"ok": False, "action": "start", "state": self.state_value, "message": guard}
+                    try:
+                        self._open_driver_and_controller()
+                    except Exception as exc:  # noqa: BLE001 - arm offline must not stop station
+                        message = str(exc) or self._arm_error or "arm not connected"
+                        if "arm not ready" not in message and "机械臂" not in message:
+                            message = f"机械臂未连接/未使能 (arm not ready): {message}"
+                        self._log("error", message)
+                        return {
+                            "ok": False,
+                            "action": "start",
+                            "state": self.state_value,
+                            "message": message,
+                        }
+                controller = self._controller
+                if controller is None:
+                    return {
+                        "ok": False,
+                        "action": "start",
+                        "state": self.state_value,
+                        "message": self._arm_error or "controller not ready",
+                    }
+                return self._cmd_start(controller, selection=selection)
             controller = self._controller
             if controller is None:
+                message = (
+                    self._arm_error
+                    or self._start_error
+                    or "机械臂未连接/未使能 (arm not ready)"
+                )
+                self._log("warn", f"{action} rejected: {message}")
                 return {
                     "ok": False,
                     "action": action,
                     "state": self.state_value,
-                    "message": self._start_error or "controller not ready",
+                    "message": message,
                 }
-            if action == "start":
-                return self._cmd_start(controller, selection=selection)
             try:
                 if action == "stop":
                     controller.stop("remote stop")
@@ -1158,57 +1368,81 @@ class StationService:
     # -- control loop --------------------------------------------------------------
 
     def _loop(self) -> None:
-        drv = self._drv
-        controller = self._controller
-        link = self._link
-        ctrl_cfg = self._ctrl_cfg
-        if drv is None or controller is None or ctrl_cfg is None:
-            return
         period = 1.0 / self.cfg.station.control_hz
         next_t = time.monotonic()
         started_at = next_t
         next_log = started_at + self.log_interval_s
         while not self._stop_event.is_set():
             now = time.monotonic()
+            res = None
             try:
                 with self._cmd_lock:
-                    if hasattr(drv, "read_actuation"):
-                        _, q, dq = drv.read_actuation()
-                    else:  # pragma: no cover
-                        _, q, dq = drv.state()
-                    fault = drv.fault_reason
-                    if fault and controller.state == StationState.RUNNING:
-                        controller.emergency_stop(f"driver fault: {fault}")
-                        self._log("error", f"fault: {fault}")
-                    res = controller.tick(q, dq, now=now)
-                    drv.tick()
-                    if link is not None:
-                        status = "BUSY" if controller.state == StationState.RUNNING else (
-                            "ERROR" if controller.state == StationState.ERROR else "ONLINE"
-                        )
-                        link.set_status(status)
-                        link.tick_once(now)
-                    with self._state_lock:
-                        self._q = np.asarray(q, dtype=np.float64).copy()
-                        self._dq = np.asarray(dq, dtype=np.float64).copy()
-                        self._target = np.asarray(controller.target, dtype=np.float64).copy()
-                    live = self.live
-                    if live is not None:
-                        live_error = controller.reason if controller.state == StationState.ERROR else None
-                        try:
-                            live.update_robot(
-                                status=controller.state.value,
-                                joints=self._q.tolist(),
-                                error=live_error,
+                    drv = self._drv
+                    controller = self._controller
+                    link = self._link
+                    ctrl_cfg = self._ctrl_cfg
+                    if drv is not None and controller is not None and ctrl_cfg is not None:
+                        if hasattr(drv, "read_actuation"):
+                            _, q, dq = drv.read_actuation()
+                        else:  # pragma: no cover
+                            _, q, dq = drv.state()
+                        fault = drv.fault_reason
+                        if fault and controller.state == StationState.RUNNING:
+                            controller.emergency_stop(f"driver fault: {fault}")
+                            self._log("error", f"fault: {fault}")
+                        res = controller.tick(q, dq, now=now)
+                        drv.tick()
+                        if link is not None:
+                            status = "BUSY" if controller.state == StationState.RUNNING else (
+                                "ERROR" if controller.state == StationState.ERROR else "ONLINE"
                             )
-                        except Exception:  # noqa: BLE001 - Live View never affects control
-                            pass
+                            link.set_status(status)
+                            link.tick_once(now)
+                        with self._state_lock:
+                            self._q = np.asarray(q, dtype=np.float64).copy()
+                            self._dq = np.asarray(dq, dtype=np.float64).copy()
+                            self._target = np.asarray(controller.target, dtype=np.float64).copy()
+                        live = self.live
+                        if live is not None:
+                            live_error = controller.reason if controller.state == StationState.ERROR else None
+                            try:
+                                live.update_robot(
+                                    status=controller.state.value,
+                                    joints=self._q.tolist(),
+                                    error=live_error,
+                                )
+                            except Exception:  # noqa: BLE001 - Live View never affects control
+                                pass
+                    else:
+                        # No arm driver/controller yet: keep platform heartbeat + Live View alive.
+                        if link is not None:
+                            link.set_status("ONLINE")
+                            link.tick_once(now)
+                        live = self.live
+                        if live is not None:
+                            try:
+                                live.update_robot(
+                                    status="idle",
+                                    joints=None,
+                                    error=(
+                                        self._arm_error
+                                        or "机械臂未连接/未使能 (arm offline)"
+                                    ),
+                                )
+                            except Exception:  # noqa: BLE001
+                                pass
+                    if link is not None:
+                        arm_state = str(self._arm_status().get("state") or "")
+                        if arm_state != self._last_caps_arm_state:
+                            self._last_caps_arm_state = arm_state
+                            self._update_link_capabilities()
             except Exception as exc:  # noqa: BLE001
                 self._log("error", f"control loop error: {exc}")
                 self._exit_code = 1
                 self._stop_event.set()
                 break
 
+            link = self._link
             if link is not None and link.fatal_reason:
                 self._log("error", f"fatal platform error: {link.fatal_reason}")
                 self._exit_code = 2
@@ -1217,13 +1451,18 @@ class StationService:
 
             if now >= next_log:
                 next_log = now + self.log_interval_s
+                controller = self._controller
                 rtt = link.rtt_summary() if link is not None else {"p50_ms": 0.0, "p95_ms": 0.0}
                 pol = policy_summary(self._policy) if self._policy is not None else None
+                state_name = controller.state.value if controller is not None else self.state_value
                 msg = (
-                    f"state={controller.state.value} connected={link.connected if link else False} "
+                    f"state={state_name} connected={link.connected if link else False} "
                     f"hb_rtt p50={rtt['p50_ms']:.2f}ms p95={rtt['p95_ms']:.2f}ms "
-                    f"dropped={controller.dropped_frames} heartbeats={link.heartbeats if link else 0}"
+                    f"dropped={controller.dropped_frames if controller is not None else 0} "
+                    f"heartbeats={link.heartbeats if link else 0}"
                 )
+                if controller is None and self._arm_error:
+                    msg += f" arm=offline"
                 if link is not None and link.lost_reason and not link.connected:
                     msg += f" lost={link.lost_reason}"
                 if pol is not None:
@@ -1231,7 +1470,7 @@ class StationService:
                         f" policy_req={pol['requests']} policy_rtt_p95={pol['rtt_p95_ms']:.2f}ms "
                         f"failures={pol['failures']}"
                     )
-                if res.reason:
+                if res is not None and res.reason:
                     msg += f" reason={res.reason}"
                 self._log("info", msg)
 
@@ -1278,7 +1517,7 @@ class StationService:
             policy_errors = controller.policy_errors
         else:
             state = self.state_value
-            reason = self._start_error
+            reason = self._arm_error or self._start_error
             ticks = dropped = policy_errors = 0
 
         if link is not None:
@@ -1348,9 +1587,12 @@ class StationService:
                     "mode": self.cfg.driver.mode,
                     "plugin": resolve_driver_plugin(self.cfg.driver),
                     "name": getattr(drv, "name", self.cfg.driver.mode) if drv is not None else self.cfg.driver.mode,
+                    "connected": bool(drv is not None and self._open_driver),
                     "fault": getattr(drv, "fault_reason", None) if drv is not None else None,
                     "read_only": bool(getattr(drv, "read_only", self.dry_run)) if drv is not None else self.dry_run,
                 },
+                "arm": self._arm_status(drv),
+                "camera_status": self._camera_status(),
                 "q": q,
                 "dq": dq,
                 "target": target,

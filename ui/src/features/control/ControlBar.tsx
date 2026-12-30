@@ -15,10 +15,14 @@ export function ControlBar({ dryRun, connected }: Props) {
   const { t } = useTranslation()
   const [confirm, setConfirm] = useState<'home' | 'reset' | null>(null)
 
-  const send = (action: string) => {
-    const ok = stationClient.command(action)
-    if (ok) toast.success(`${t('control.commandSent')}: ${action}`)
-    else toast.error(stationClient.getView().lastError || t('control.commandFailed'))
+  const send = async (action: string) => {
+    try {
+      const res = await stationClient.control(action)
+      if (res.ok) toast.success(`${t('control.commandSent')}: ${action}`)
+      else toast.error(res.message || stationClient.getView().lastError || t('control.commandFailed'))
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t('control.commandFailed'))
+    }
   }
 
   const motionDisabled = dryRun || !connected
@@ -28,18 +32,18 @@ export function ControlBar({ dryRun, connected }: Props) {
       <Button
         variant="danger"
         size="lg"
-        onClick={() => send('estop')}
+        onClick={() => void send('estop')}
         title={t('control.estopHint')}
         data-testid="btn-estop"
       >
         <OctagonX className="size-5" />
         {t('control.estop')}
       </Button>
-      <Button variant="success" onClick={() => send('start')} disabled={motionDisabled} title={dryRun ? t('control.dryRunBlocked') : undefined}>
+      <Button variant="success" onClick={() => void send('start')} disabled={motionDisabled} title={dryRun ? t('control.dryRunBlocked') : undefined}>
         <Play className="size-4" />
         {t('control.start')}
       </Button>
-      <Button variant="secondary" onClick={() => send('stop')} disabled={motionDisabled}>
+      <Button variant="secondary" onClick={() => void send('stop')} disabled={motionDisabled}>
         <Square className="size-4" />
         {t('control.stop')}
       </Button>
@@ -63,7 +67,7 @@ export function ControlBar({ dryRun, connected }: Props) {
             <Button
               variant="default"
               onClick={() => {
-                if (confirm) send(confirm)
+                if (confirm) void send(confirm)
                 setConfirm(null)
               }}
             >

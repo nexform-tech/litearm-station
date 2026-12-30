@@ -22,25 +22,25 @@ describe('ControlBar', () => {
     vi.restoreAllMocks()
   })
 
-  it('sends estop immediately without confirmation', () => {
-    const spy = vi.spyOn(stationClient, 'command').mockReturnValue(true)
+  it('sends estop immediately without confirmation', async () => {
+    const spy = vi.spyOn(stationClient, 'control').mockResolvedValue({ ok: true, action: 'estop', state: 'safe_stop', message: 'estop' })
     render(<ControlBar dryRun={false} connected={true} />)
     fireEvent.click(screen.getByTestId('btn-estop'))
-    expect(spy).toHaveBeenCalledWith('estop')
+    await waitFor(() => expect(spy).toHaveBeenCalledWith('estop'))
   })
 
-  it('disables motion buttons in dry-run but keeps estop enabled', () => {
-    const spy = vi.spyOn(stationClient, 'command').mockReturnValue(true)
+  it('disables motion buttons in dry-run but keeps estop enabled', async () => {
+    const spy = vi.spyOn(stationClient, 'control').mockResolvedValue({ ok: true, action: 'estop', state: 'safe_stop', message: 'estop' })
     render(<ControlBar dryRun={true} connected={true} />)
     expect((screen.getByTestId('btn-estop') as HTMLButtonElement).disabled).toBe(false)
     const start = screen.getByRole('button', { name: /开始|Start/ }) as HTMLButtonElement
     expect(start.disabled).toBe(true)
     fireEvent.click(screen.getByTestId('btn-estop'))
-    expect(spy).toHaveBeenCalledWith('estop')
+    await waitFor(() => expect(spy).toHaveBeenCalledWith('estop'))
   })
 
   it('requires confirmation before home', async () => {
-    const spy = vi.spyOn(stationClient, 'command').mockReturnValue(true)
+    const spy = vi.spyOn(stationClient, 'control').mockResolvedValue({ ok: true, action: 'home', state: 'idle', message: 'home' })
     render(<ControlBar dryRun={false} connected={true} />)
     const home = screen.getByRole('button', { name: /回零|Home/ })
     fireEvent.click(home)
@@ -48,5 +48,18 @@ describe('ControlBar', () => {
     const confirm = await screen.findByRole('button', { name: /确认|Confirm/ })
     fireEvent.click(confirm)
     await waitFor(() => expect(spy).toHaveBeenCalledWith('home'))
+  })
+
+  it('shows the arm-offline error when start is refused', async () => {
+    const { toast } = await import('sonner')
+    vi.spyOn(stationClient, 'control').mockResolvedValue({
+      ok: false,
+      action: 'start',
+      state: 'idle',
+      message: '机械臂未连接/未使能 (arm not ready): serial port missing',
+    })
+    render(<ControlBar dryRun={false} connected={true} />)
+    fireEvent.click(screen.getByRole('button', { name: /开始|Start/ }))
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('机械臂未连接')))
   })
 })

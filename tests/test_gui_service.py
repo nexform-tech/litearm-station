@@ -407,6 +407,116 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(saved.robot.id, "dev_1")
         svc.shutdown()
 
+    def test_real_driver_opens_lazily_while_station_stays_online(self) -> None:
+        cfg = make_cfg()
+        cfg.driver.mode = "real"
+        cfg.driver.plugin = ""
+        cfg.cameras["top"] = CameraConfig(device="/dev/video0", role="top", type="fake")
+        client = FakePlatformClient()
+        client.devices["dev_1"] = {"id": "dev_1", "serial": "LA4-A-001", "name": "Test Arm", "model": "LiteArm V4"}
+
+        class CountingDriver(FakeArmDriver):
+            def __init__(self) -> None:
+                super().__init__(max_joint_speed=0.5)
+                self.opens = 0
+                self.closes = 0
+
+            def open(self) -> None:
+                self.opens += 1
+                super().open()
+
+            def close(self) -> None:
+                self.closes += 1
+                super().close()
+
+        driver = CountingDriver()
+        svc = StationService(
+            cfg,
+            self.creds,
+            cfg_path=self.tmp / "station.yaml",
+            creds_path=self.tmp / "credentials",
+            client=client,
+            driver=driver,
+            policy_factory=lambda: (lambda obs: np.zeros(7)),
+        )
+        svc.start()
+        try:
+            # Arm is not opened/enabled at station start, but platform link and cameras are up.
+            self.assertEqual(driver.opens, 0)
+            self.assertFalse(driver._opened)
+            snap = svc.snapshot()
+            self.assertTrue(snap["platform"]["online"])
+            self.assertEqual(snap["station"]["state"], "idle")
+            self.assertFalse(snap["station"]["arm"]["connected"])
+            self.assertEqual(snap["station"]["arm"]["state"], "offline")
+            self.assertFalse(snap["station"]["driver"]["connected"])
+            caps = svc._runtime_capabilities()
+            self.assertFalse(caps["arm_connected"])
+            self.assertEqual(caps["arm_state"], "offline")
+            self.assertIn("top", caps["camera_status"])
+            # stop/home/reset do not touch the arm and are refused cleanly.
+            refused = svc.command("stop")
+            self.assertFalse(refused["ok"])
+            self.assertIn("arm", refused["message"].lower())
+            self.assertEqual(driver.opens, 0)
+            # Only an explicit start opens the arm driver.
+            res = svc.command("start")
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(driver.opens, 1)
+            self.assertTrue(driver._opened)
+            time.sleep(0.1)
+            snap = svc.snapshot()
+            self.assertEqual(snap["station"]["state"], "running")
+            self.assertTrue(snap["station"]["arm"]["connected"])
+            self.assertTrue(svc._runtime_capabilities()["arm_connected"])
+            self.assertTrue(svc.snapshot()["platform"]["online"])
+        finally:
+            svc.shutdown()
+        self.assertEqual(driver.closes, 1)
+
+    def test_arm_open_failure_keeps_heartbeat_and_reports_arm_offline(self) -> None:
+        cfg = make_cfg()
+        cfg.driver.mode = "real"
+        cfg.driver.plugin = ""
+        client = FakePlatformClient()
+        client.devices["dev_1"] = {"id": "dev_1", "serial": "LA4-A-001", "name": "Test Arm", "model": "LiteArm V4"}
+
+        class BrokenDriver(FakeArmDriver):
+            def open(self) -> None:
+                raise RuntimeError("No LiteGrip hold feedback")
+
+            def close(self) -> None:
+                return None
+
+        driver = BrokenDriver()
+        svc = StationService(
+            cfg,
+            self.creds,
+            cfg_path=self.tmp / "station.yaml",
+            creds_path=self.tmp / "credentials",
+            client=client,
+            driver=driver,
+            policy_factory=lambda: (lambda obs: np.zeros(7)),
+        )
+        svc.start()
+        try:
+            self.assertTrue(svc.snapshot()["platform"]["online"])
+            res = svc.command("start")
+            self.assertFalse(res["ok"])
+            self.assertIn("No LiteGrip hold feedback", res["message"])
+            self.assertIn("机械臂", res["message"])
+            # Failed start does not kill the station or platform heartbeat.
+            self.assertTrue(client.heartbeats)
+            snap = svc.snapshot()
+            self.assertEqual(snap["station"]["state"], "idle")
+            self.assertFalse(snap["station"]["arm"]["connected"])
+            self.assertIn("No LiteGrip hold feedback", snap["station"]["reason"])
+            self.assertTrue(snap["platform"]["online"])
+            time.sleep(0.1)
+            self.assertEqual(svc.snapshot()["platform"]["online"], True)
+        finally:
+            svc.shutdown()
+
     def test_start_does_not_register_device(self) -> None:
         client = FakePlatformClient()
         client.devices["dev_1"] = {"id": "dev_1", "serial": "LA4-A-001", "name": "Test Arm", "model": "LiteArm V4"}
