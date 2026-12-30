@@ -37,9 +37,11 @@ class FakePlatformClient:
         self.lease_session: str | None = None
         self.released: list[str] = []
         self.fail_heartbeat: Exception | None = None
+        self.register_keys: list[str | None] = []
 
     def register_device(self, serial, *, name=None, model=None, firmware_version=None,
                         sdk_version=None, capabilities=None, idempotency_key=None):
+        self.register_keys.append(idempotency_key)
         existing = self.devices.get(serial)
         device = existing or {"id": f"dev_{len(self.devices) + 1}", "serial": serial, "status": "OFFLINE"}
         device.update({"name": name or serial, "capabilities": capabilities})
@@ -129,6 +131,9 @@ class SetupTest(unittest.TestCase):
                 )
                 self.assertEqual(second["device"]["id"], "dev_1")
                 self.assertEqual(len(client.devices), 1)
+                self.assertEqual(client.register_keys, [None, None])
+                self.assertTrue(any("registered_at=" in line for line in out))
+                self.assertTrue(any("updated existing binding" in line for line in out))
             finally:
                 if old_home is None:
                     os.environ.pop("LITEARM_HOME", None)

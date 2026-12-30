@@ -52,6 +52,19 @@ class PlatformClientTest(unittest.TestCase):
         )
         self.assertEqual(device["id"], "dev_1")
 
+    def test_register_device_omits_idempotency_header_without_key(self) -> None:
+        def handler(method, url, headers, body):
+            assert method == "POST"
+            assert url == "https://platform.test/api/v1/devices/register"
+            assert headers["Authorization"] == "Bearer lta_key"
+            assert "Idempotency-Key" not in headers
+            return json_response(200, {"id": "dev_1", "serial": "LA4-A-001", "status": "OFFLINE"})
+
+        transport = FakeTransport(handler)
+        client = PlatformClient("https://platform.test", "lta_key", transport=transport)
+        device = client.register_device("LA4-A-001", name="A")
+        self.assertEqual(device["id"], "dev_1")
+
     def test_lease_and_delete(self) -> None:
         def handler(method, url, headers, body):
             if method == "POST" and url.endswith("/devices/dev_1/lease"):

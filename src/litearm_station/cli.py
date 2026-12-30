@@ -84,7 +84,7 @@ def _setup(sub) -> None:
     p.add_argument("--api-url")
     p.add_argument("--gateway-url")
     p.add_argument("--data-url")
-    p.add_argument("--serial", help="Device serial (unique per tenant)")
+    p.add_argument("--serial", help="Device serial (unique per tenant; keep it stable to preserve the binding time)")
     p.add_argument("--name", help="Device display name")
     p.add_argument("--model", help="Device model")
     p.add_argument("--port", help="Arm serial port (e.g. /dev/ttyACM0)")

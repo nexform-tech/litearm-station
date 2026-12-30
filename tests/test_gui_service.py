@@ -29,9 +29,13 @@ class FakePlatformClient:
         self.lease_session: str | None = None
         self.released: list[str] = []
         self.fail_heartbeat: Exception | None = None
+        self.register_calls = 0
+        self.register_keys: list[str | None] = []
 
     def register_device(self, serial, *, name=None, model=None, firmware_version=None,
                         sdk_version=None, capabilities=None, idempotency_key=None):
+        self.register_calls += 1
+        self.register_keys.append(idempotency_key)
         existing = next((d for d in self.devices.values() if d["serial"] == serial), None)
         device = existing or {"id": f"dev_{len(self.devices) + 1}", "serial": serial, "status": "OFFLINE"}
         device.update({"name": name or serial, "capabilities": capabilities})
@@ -348,6 +352,7 @@ class ServiceTest(unittest.TestCase):
 
             res = svc.bind_device("dev_2")
             self.assertTrue(res["ok"], res)
+            self.assertEqual(client.register_calls, 0)
             self.assertTrue(res["restarted"])
             self.assertEqual(svc.cfg.robot.id, "dev_2")
             self.assertEqual(svc.cfg.robot.serial, "LA4-B-002")
@@ -394,11 +399,24 @@ class ServiceTest(unittest.TestCase):
                 "serial": "LA4-N-001", "name": "New Arm", "driver_mode": "fake", "port": "/dev/ttyACM0",
             })
         self.assertEqual(res["device"]["id"], "dev_1")
+        self.assertEqual(fake.register_calls, 1)
+        self.assertEqual(fake.register_keys, [None])
         self.assertTrue(cfg_path.exists())
         saved = load_station_config(cfg_path)
         self.assertEqual(saved.robot.serial, "LA4-N-001")
         self.assertEqual(saved.robot.id, "dev_1")
         svc.shutdown()
+
+    def test_start_does_not_register_device(self) -> None:
+        client = FakePlatformClient()
+        client.devices["dev_1"] = {"id": "dev_1", "serial": "LA4-A-001", "name": "Test Arm", "model": "LiteArm V4"}
+        svc = self._service(client=client)
+        svc.start()
+        try:
+            self.assertEqual(client.register_calls, 0)
+            self.assertTrue(client.heartbeats)
+        finally:
+            svc.shutdown()
 
 
 if __name__ == "__main__":

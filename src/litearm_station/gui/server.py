@@ -296,6 +296,7 @@ def create_app(
 
     @app.post("/api/devices/bind")
     def device_bind(body: BindBody) -> dict[str, Any]:
+        """Select an existing platform device locally; never registers/binds on the platform."""
         try:
             return _jsonable(service.bind_device(body.device_id))
         except Exception as exc:  # noqa: BLE001

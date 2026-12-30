@@ -191,6 +191,8 @@ class CliTest(unittest.TestCase):
         ])
         self.assertEqual(code, 0, err)
         self.assertIn("registered device dev_1", out)
+        self.assertIn("registered_at=", out)
+        self.assertIn("updated existing binding", out)
         self.assertEqual(self.platform.register_calls, 2)
         self.assertEqual(len(self.platform.devices), 1)
 

@@ -1542,7 +1542,11 @@ class StationService:
         return result
 
     def bind_device(self, device_id: str) -> dict[str, Any]:
-        """Bind an existing platform device to station.yaml and restart the service."""
+        """Select an existing platform device for station.yaml and restart the service.
+
+        This only switches the locally controlled device; it never registers or
+        binds anything on the platform.
+        """
         device_id = str(device_id or "").strip()
         if not device_id:
             raise ValueError("device_id is required")
@@ -1564,7 +1568,7 @@ class StationService:
             save_station_config(self.cfg, self.cfg_path)
         self._log(
             "info",
-            f"bound device id={self.cfg.robot.id} serial={self.cfg.robot.serial} name={self.cfg.robot.name}",
+            f"selected current device id={self.cfg.robot.id} serial={self.cfg.robot.serial} name={self.cfg.robot.name}",
         )
         restarted = False
         message = ""
@@ -1596,6 +1600,7 @@ class StationService:
             lines.append(line)
             self._log("info", line, category="setup")
 
+        previous_device_id = self.cfg.robot.id
         result = run_setup(
             existing=self.cfg,
             creds=self.creds,
@@ -1615,6 +1620,16 @@ class StationService:
             register=bool(payload.get("register_device", payload.get("register", True))),
             stdout=sink,
         )
+        bound_device = result.get("device")
+        if isinstance(bound_device, Mapping) and bound_device.get("id"):
+            same_device = bool(previous_device_id) and str(bound_device.get("id")) == previous_device_id
+            self._log(
+                "info",
+                f"device {'updated' if same_device else 'bound'} id={bound_device.get('id')} "
+                f"serial={bound_device.get('serial')} "
+                f"registered_at={bound_device.get('registered_at') or '-'}",
+                category="setup",
+            )
         old_runtime = self._runtime_signature(self.cfg)
         new_cfg = result["config"]
         self.cfg = new_cfg

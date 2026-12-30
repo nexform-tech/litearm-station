@@ -77,6 +77,7 @@ export function DevicesPage() {
   const { t } = useTranslation()
   const { snapshot } = useStation()
   const currentDeviceId = snapshot?.platform.device_id ?? ''
+  const currentSerial = snapshot?.platform.serial ?? ''
   const [auth, setAuth] = useState<AuthStatus | null>(null)
   const [devices, setDevices] = useState<DeviceRecord[]>([])
   const [devicesError, setDevicesError] = useState('')
@@ -87,6 +88,7 @@ export function DevicesPage() {
   const [wizard, setWizard] = useState<WizardState>(EMPTY_WIZARD)
   const [dryRunOutput, setDryRunOutput] = useState<string[]>([])
   const [registerResult, setRegisterResult] = useState<string>('')
+  const [boundRegisteredAt, setBoundRegisteredAt] = useState<string>('')
   const [confirmRegister, setConfirmRegister] = useState(false)
   const [busy, setBusy] = useState(false)
   const wizardPrefilled = useRef(false)
@@ -150,7 +152,7 @@ export function DevicesPage() {
     if (!loginForm.api_key.trim()) return
     setBusy(true)
     try {
-      const res = await stationClient.login({
+      await stationClient.login({
         api_key: loginForm.api_key.trim(),
         api_url: loginForm.api_url.trim(),
         gateway_url: loginForm.gateway_url.trim(),
@@ -160,7 +162,8 @@ export function DevicesPage() {
       setLoginForm((prev) => ({ ...prev, api_key: '' }))
       await loadAuth()
       await loadDevices()
-      setRegisterResult(String(res.api_url ?? ''))
+      setRegisterResult('')
+      setBoundRegisteredAt('')
     } catch (err) {
       toast.error(`${t('devices.loginFailed')}: ${errorText(err)}`)
     } finally {
@@ -177,6 +180,11 @@ export function DevicesPage() {
     checkpoint: wizard.checkpoint.trim(),
     cameras: wizard.cameras.trim() || null,
   })
+
+  const isUpdateBinding =
+    Boolean(currentDeviceId) &&
+    wizard.serial.trim() !== '' &&
+    wizard.serial.trim() === currentSerial.trim()
 
   const onDryRun = async () => {
     setBusy(true)
@@ -200,7 +208,8 @@ export function DevicesPage() {
       const res = await stationClient.setupRegister(wizardPayload())
       const deviceId = res.device?.id ?? ''
       setRegisterResult(deviceId)
-      toast.success(`${t('devices.registered')}: ${deviceId}`)
+      setBoundRegisteredAt(String(res.device?.registered_at ?? ''))
+      toast.success(`${isUpdateBinding ? t('devices.bindingUpdated') : t('devices.registered')}: ${deviceId}`)
       setDryRunOutput(res.output ?? [])
       await loadAuth()
       await loadDevices()
@@ -310,6 +319,7 @@ export function DevicesPage() {
               <label className="block space-y-1">
                 <span className="text-muted-foreground">{t('devices.serial')}</span>
                 <Input {...field('serial')} />
+                <span className="block text-[0.65rem] text-muted-foreground">{t('devices.serialHint')}</span>
               </label>
               <label className="block space-y-1">
                 <span className="text-muted-foreground">{t('devices.name')}</span>
@@ -367,13 +377,19 @@ export function DevicesPage() {
                 {t('devices.dryRunTest')}
               </Button>
               <Button onClick={() => setConfirmRegister(true)} disabled={busy || !wizard.serial.trim()}>
-                {t('devices.saveAndRegister')}
+                {isUpdateBinding ? t('devices.updateBinding') : t('devices.saveAndRegister')}
               </Button>
             </div>
+            <p className="text-[0.65rem] leading-4 text-muted-foreground">{t('devices.keyRotationHint')}</p>
             {dryRunOutput.length > 0 && (
               <pre className="mono max-h-32 overflow-auto rounded-lg bg-muted p-2 text-[0.65rem]">{dryRunOutput.join('\n')}</pre>
             )}
-            {registerResult && <Badge tone="ok">device id: {registerResult}</Badge>}
+            {registerResult && (
+              <Badge tone="ok">
+                device id: {registerResult}
+                {boundRegisteredAt ? ` · ${boundRegisteredAt}` : ''}
+              </Badge>
+            )}
           </CardContent>
         </Card>
       </div>
@@ -399,6 +415,7 @@ export function DevicesPage() {
                   <Th>{t('devices.colName')}</Th>
                   <Th>{t('devices.colSerial')}</Th>
                   <Th>{t('devices.colStatus')}</Th>
+                  <Th>{t('devices.colRegisteredAt')}</Th>
                   <Th>{t('devices.colVia')}</Th>
                   <Th>{t('devices.colLastSeen')}</Th>
                   <Th>{t('devices.colCapabilities')}</Th>
@@ -416,6 +433,14 @@ export function DevicesPage() {
                     <Td className="mono text-xs">{device.serial ?? '-'}</Td>
                     <Td>
                       <Badge tone={statusTone(device.status)}>{device.status ?? '-'}</Badge>
+                    </Td>
+                    <Td className="mono text-xs">
+                      {device.registered_at ?? '-'}
+                      {device.registered_by_key_changed_at ? (
+                        <div className="text-[0.65rem] text-muted-foreground">
+                          {t('devices.keyChangedAt')} {device.registered_by_key_changed_at}
+                        </div>
+                      ) : null}
                     </Td>
                     <Td className="text-xs">{device.registered_via ?? '-'}</Td>
                     <Td className="mono text-xs">{device.last_seen_at ?? '-'}</Td>
@@ -450,9 +475,11 @@ export function DevicesPage() {
 
       <Dialog open={confirmRegister} onOpenChange={setConfirmRegister}>
         <DialogContent>
-          <DialogTitle>{t('devices.registerConfirmTitle')}</DialogTitle>
+          <DialogTitle>
+            {isUpdateBinding ? t('devices.updateConfirmTitle') : t('devices.registerConfirmTitle')}
+          </DialogTitle>
           <DialogDescription>
-            {t('devices.registerConfirmBody')}{' '}
+            {isUpdateBinding ? t('devices.updateConfirmBody') : t('devices.registerConfirmBody')}{' '}
             <span className="mono text-foreground">
               {wizard.serial.trim()}
               {wizard.name.trim() ? ` / ${wizard.name.trim()}` : ''}

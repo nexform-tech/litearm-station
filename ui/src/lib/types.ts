@@ -81,7 +81,7 @@ export interface AuthStatus {
   api_key: string
   credentials_path?: string
   tenant?: { id?: string; name?: string; slug?: string }
-  key?: { prefix?: string; scopes?: string[] }
+  key?: { id?: string; name?: string; prefix?: string; scopes?: string[] }
   error?: string
 }
 
@@ -91,6 +91,9 @@ export interface DeviceRecord {
   name?: string
   status?: string
   registered_via?: string
+  registered_at?: string | null
+  first_registered_by_key_id?: string | null
+  registered_by_key_changed_at?: string | null
   last_seen_at?: string | null
   model?: string
   capabilities?: Record<string, unknown> | null

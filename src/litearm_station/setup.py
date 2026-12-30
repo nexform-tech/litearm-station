@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import socket
-import uuid
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
@@ -29,6 +28,12 @@ DEFAULT_MODEL = "LiteArm V4"
 
 
 def default_serial() -> str:
+    """Hostname fallback for the device serial.
+
+    The serial is the device's unique binding key inside a tenant. Real hardware
+    should pass a stable hardware serial (``--serial``) instead of relying on the
+    hostname, otherwise a hostname change looks like a new device to the platform.
+    """
     return socket.gethostname() or "litearm"
 
 
@@ -115,6 +120,14 @@ def register_device(
     *,
     idempotency_key: str | None = None,
 ) -> dict[str, Any]:
+    """Bind or refresh the device on the platform.
+
+    Registration is already idempotent by ``tenant + serial`` on the platform, so
+    the client does not send a random ``Idempotency-Key`` per call. A stable key
+    would need to include the API key identity too; otherwise rotating the key
+    with the same payload would replay the previous cached response and skip the
+    binding-key update.
+    """
     return client.register_device(
         cfg.robot.serial,
         name=cfg.robot.name,
@@ -122,7 +135,7 @@ def register_device(
         firmware_version=cfg.robot.firmware_version or None,
         sdk_version=cfg.robot.sdk_version or None,
         capabilities=capabilities(cfg),
-        idempotency_key=idempotency_key or str(uuid.uuid4()),
+        idempotency_key=idempotency_key,
     )
 
 
@@ -198,6 +211,7 @@ def run_setup(
         if not creds.api_key:
             raise PlatformApiError(401, "invalid_api_key", "API key is missing; run `litearm auth login` first")
         api = client or PlatformClient(creds.resolved_api_url(cfg), creds.api_key)
+        previous_device_id = cfg.robot.id
         device = register_device(api, cfg)
         cfg.robot.id = str(device["id"])
         registered = device
@@ -205,8 +219,12 @@ def run_setup(
             save_station_config(cfg, station_path)
         stdout(
             f"[setup] registered device {device['id']} serial={device['serial']} "
-            f"status={device.get('status', '?')}"
+            f"status={device.get('status', '?')} registered_at={device.get('registered_at') or '-'}"
         )
+        if previous_device_id and previous_device_id == str(device["id"]):
+            stdout("[setup] updated existing binding; device id and first binding time are unchanged")
+        else:
+            stdout("[setup] created binding; later re-binds keep the device id and first binding time")
     elif save and creds.api_key:
         save_credentials(creds, creds_path)
     return {"config": cfg, "device": registered, "dry_run": dry_run_result}

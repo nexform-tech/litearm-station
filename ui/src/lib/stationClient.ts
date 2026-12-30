@@ -275,6 +275,7 @@ export class StationClient {
     return this.request<CurrentDeviceStatus>('/api/devices/current')
   }
 
+  /** Switch the locally controlled device to an existing platform device (no platform write). */
   bindDevice(deviceId: string) {
     return this.post<BindDeviceResult>('/api/devices/bind', { device_id: deviceId })
   }
