@@ -1,6 +1,7 @@
 # Build / packaging
 build/
 dist/
+release/
 *.whl
 *.egg-info/
 
