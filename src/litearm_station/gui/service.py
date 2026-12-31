@@ -40,6 +40,7 @@ from ..drivers import create_driver
 from ..platform_client import PlatformApiError, PlatformClient, PlatformUnavailable
 from ..policy_client import PolicyStats
 from ..station.controller import ControlConfig, StationController, StationState
+from ..station.kinematics import PoseIKError
 from ..station.state import StateResolver
 from ..station.errors import RunnerError
 from ..station.link import LinkConfig, PlatformLink
@@ -395,6 +396,7 @@ class StationService:
         self._arm_error = ""
         self._platform_disconnect_reason = ""
         self._last_caps_arm_state = ""
+        self._probe_drv: Any = None
 
     def _arm_status(self, driver: Any = None) -> dict[str, Any]:
         drv = self._drv if driver is None else driver
@@ -1097,6 +1099,435 @@ class StationService:
             except Exception as exc:  # noqa: BLE001
                 self._log("error", f"{action} failed: {exc}")
                 return {"ok": False, "action": action, "state": self.state_value, "message": str(exc)}
+
+    # -- point-to-point motion (move_joint / move_pose) -----------------------------
+
+    def _ensure_controller_for_motion(
+        self, action: str
+    ) -> tuple[StationController | None, dict[str, Any] | None]:
+        """Open the arm on demand (like home) before a point-to-point motion."""
+        if self._controller is not None:
+            return self._controller, None
+        guard = self._start_guard_message()
+        if guard is not None:
+            self._log("warn", guard)
+            return None, {
+                "ok": False,
+                "action": action,
+                "state": self.state_value,
+                "reason": "platform_not_connected",
+                "message": guard,
+            }
+        try:
+            self._open_driver_and_controller()
+        except Exception as exc:  # noqa: BLE001 - arm offline must not stop station
+            message = str(exc) or self._arm_error or "arm not connected"
+            if "arm not ready" not in message and "机械臂" not in message:
+                message = f"机械臂未连接/未使能 (arm not ready): {message}"
+            self._log("error", message)
+            return None, {
+                "ok": False,
+                "action": action,
+                "state": self.state_value,
+                "reason": "arm_not_ready",
+                "message": message,
+            }
+        controller = self._controller
+        if controller is None:
+            message = self._arm_error or self._start_error or "机械臂未连接/未使能 (arm not ready)"
+            self._log("warn", f"{action} rejected: {message}")
+            return None, {
+                "ok": False,
+                "action": action,
+                "state": self.state_value,
+                "reason": "controller_not_ready",
+                "message": message,
+            }
+        return controller, None
+
+    def _measured_joint_q(
+        self, controller: StationController, driver: Any
+    ) -> list[float] | None:
+        indices, _ = controller.joint_layout()
+        if not indices:
+            return None
+        try:
+            if hasattr(driver, "read_actuation"):
+                _, pos, _ = driver.read_actuation()
+            else:  # pragma: no cover - legacy driver
+                _, pos, _ = driver.state()
+            arr = np.asarray(pos, dtype=np.float64).reshape(-1)
+            if arr.size > max(indices) and np.isfinite(arr[indices]).all():
+                return [float(v) for v in arr[indices]]
+        except Exception:  # noqa: BLE001 - fall back to cached loop state
+            pass
+        with self._state_lock:
+            q = np.asarray(self._q, dtype=np.float64).reshape(-1).copy()
+        if q.size == len(controller.actuation):
+            vals = q[indices]
+        elif q.size == len(indices):
+            vals = q
+        else:
+            return None
+        if not np.isfinite(vals).all():
+            return None
+        return [float(v) for v in vals]
+
+    @staticmethod
+    def _normalize_pose(pose: Any) -> tuple[list[float] | None, str]:
+        """Normalize a pose argument to ``[x, y, z]`` or ``[x, y, z, roll, pitch, yaw]``."""
+        keys = ("x", "y", "z", "roll", "pitch", "yaw")
+
+        def _num(name: str, raw: Any) -> float:
+            if isinstance(raw, bool):
+                raise ValueError(f"{name} must be a number")
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                raise ValueError(f"{name} must be a number, got {raw!r}") from None
+            if not np.isfinite(value):
+                raise ValueError(f"{name} must be finite, got {raw!r}")
+            return value
+
+        try:
+            if isinstance(pose, Mapping):
+                values: dict[str, Any] = {}
+                for key in keys:
+                    raw = pose.get(key)
+                    if raw is not None:
+                        values[key] = raw
+                missing = [k for k in ("x", "y", "z") if k not in values]
+                if missing:
+                    return None, f"pose mapping is missing {missing}"
+                rpy = [k for k in ("roll", "pitch", "yaw") if k in values]
+                if rpy and len(rpy) != 3:
+                    return None, "roll, pitch and yaw must all be provided together"
+                pos = [_num(k, values[k]) for k in ("x", "y", "z")]
+                if rpy:
+                    return pos + [_num(k, values[k]) for k in ("roll", "pitch", "yaw")], ""
+                return pos, ""
+            if isinstance(pose, (str, bytes)):
+                return None, "pose must be a sequence or mapping"
+            seq = list(pose)
+            if len(seq) not in (3, 6):
+                return None, f"pose sequence must have 3 (x,y,z) or 6 (x,y,z,r,p,y) values, got {len(seq)}"
+            names = ("x", "y", "z") if len(seq) == 3 else keys
+            return [_num(n, v) for n, v in zip(names, seq)], ""
+        except TypeError:
+            return None, "pose must be a sequence or mapping"
+        except ValueError as exc:
+            return None, str(exc) or "invalid pose"
+
+    def _pose_ik_failure(self, action: str, exc: PoseIKError) -> dict[str, Any]:
+        reason = "pose_ik_unavailable" if exc.reason == "unavailable" else "pose_ik_failed"
+        message = f"位姿 IK 失败 ({exc.reason}): {exc.message}"
+        self._log("warn", f"{action} failed: {message}")
+        ik_error: dict[str, Any] = {"reason": exc.reason, "message": exc.message}
+        ik_error.update({k: v for k, v in dict(exc.details).items() if k not in ik_error})
+        return {
+            "ok": False,
+            "action": action,
+            "state": self.state_value,
+            "reason": reason,
+            "message": message,
+            "ik_error": ik_error,
+        }
+
+    def move_joint(self, joints: Any, *, speed: float | None = None) -> dict[str, Any]:
+        """Point-to-point joint-space motion to absolute joint targets (rad)."""
+        action = "move_joint"
+        if self.dry_run:
+            message = "dry-run: motion commands are disabled"
+            self._log("warn", f"{action} rejected: {message}")
+            return {"ok": False, "action": action, "state": self.state_value, "reason": "dry_run", "message": message}
+        with self._cmd_lock:
+            controller, failure = self._ensure_controller_for_motion(action)
+            if failure is not None:
+                return failure
+            assert controller is not None
+            try:
+                result = controller.move_joint(joints, speed=speed, reason="move_joint")
+            except Exception as exc:  # noqa: BLE001
+                self._log("error", f"move_joint failed: {exc}")
+                return {
+                    "ok": False,
+                    "action": action,
+                    "state": self.state_value,
+                    "reason": "driver_fault",
+                    "message": str(exc),
+                }
+            out = dict(result)
+            out["action"] = action
+            if out.get("ok"):
+                target = [round(float(v), 6) for v in (out.get("target") or [])]
+                self._log("info", f"move_joint target={target} speed={out.get('speed')}")
+            else:
+                self._log("warn", f"move_joint rejected: {out.get('reason')}: {out.get('message')}")
+            return out
+
+    def move_pose(
+        self,
+        pose: Any,
+        *,
+        frame: str | None = None,
+        speed: float | None = None,
+    ) -> dict[str, Any]:
+        """Point-to-point Cartesian motion: solve local IK then ramp joints."""
+        action = "move_pose"
+        if self.dry_run:
+            message = "dry-run: motion commands are disabled"
+            self._log("warn", f"{action} rejected: {message}")
+            return {"ok": False, "action": action, "state": self.state_value, "reason": "dry_run", "message": message}
+        normalized, err = self._normalize_pose(pose)
+        if normalized is None:
+            message = f"invalid pose: {err}"
+            self._log("warn", f"{action} rejected: {message}")
+            return {"ok": False, "action": action, "state": self.state_value, "reason": "invalid_pose", "message": message}
+        with self._cmd_lock:
+            controller, failure = self._ensure_controller_for_motion(action)
+            if failure is not None:
+                return failure
+            assert controller is not None
+            driver = self._drv
+            if driver is None:
+                message = self._arm_error or "机械臂未连接/未使能 (arm not ready)"
+                self._log("warn", f"{action} rejected: {message}")
+                return {"ok": False, "action": action, "state": self.state_value, "reason": "controller_not_ready", "message": message}
+            get_solver = getattr(driver, "pose_ik_solver", None)
+            solver = None
+            solver_error = ""
+            if callable(get_solver):
+                try:
+                    solver = get_solver()
+                except Exception as exc:  # noqa: BLE001
+                    solver_error = str(exc)
+            if solver is None:
+                message = "当前驱动/环境不支持位姿 IK (pose_ik_unavailable)"
+                if solver_error:
+                    message += f": {solver_error}"
+                self._log("warn", f"{action} rejected: {message}")
+                return {"ok": False, "action": action, "state": self.state_value, "reason": "pose_ik_unavailable", "message": message}
+
+            frames = tuple(str(f) for f in (getattr(solver, "frames", ()) or ()))
+            default_frame = getattr(solver, "default_frame", None) or (frames[0] if frames else "tool")
+            use_frame = str(frame).strip().lower() if frame is not None else str(default_frame).strip().lower()
+            if frames:
+                match = next((f for f in frames if f.lower() == use_frame), None)
+                if match is None:
+                    message = f"unsupported frame {frame!r}; supported frames: {list(frames)}"
+                    self._log("warn", f"{action} rejected: {message}")
+                    return {"ok": False, "action": action, "state": self.state_value, "reason": "invalid_pose", "message": message}
+                use_frame = match
+
+            seed_q = self._measured_joint_q(controller, driver)
+            if seed_q is None:
+                message = "无法读取当前关节角作为 IK 初值 (joint state unavailable)"
+                self._log("warn", f"{action} rejected: {message}")
+                return {"ok": False, "action": action, "state": self.state_value, "reason": "controller_not_ready", "message": message}
+
+            orientation = "given"
+            pose_vec = list(normalized)
+            if len(pose_vec) == 3:
+                try:
+                    current = solver.fk(seed_q, frame=use_frame)
+                except PoseIKError as exc:
+                    return self._pose_ik_failure(action, exc)
+                except Exception as exc:  # noqa: BLE001
+                    return self._pose_ik_failure(action, PoseIKError("no_solution", str(exc)))
+                fk_vals = np.asarray(list(current), dtype=np.float64).reshape(-1)
+                if fk_vals.size < 6 or not np.isfinite(fk_vals[:6]).all():
+                    message = f"当前位姿 FK 结果无效: {list(current)!r}"
+                    self._log("warn", f"{action} failed: {message}")
+                    return {"ok": False, "action": action, "state": self.state_value, "reason": "pose_ik_failed", "message": message}
+                pose_vec = pose_vec[:3] + [float(v) for v in fk_vals[3:6]]
+                orientation = "current"
+
+            try:
+                ik = solver.solve(pose_vec, seed_q, frame=use_frame)
+            except PoseIKError as exc:
+                return self._pose_ik_failure(action, exc)
+            except Exception as exc:  # noqa: BLE001
+                return self._pose_ik_failure(action, PoseIKError("no_solution", str(exc)))
+
+            indices, _ = controller.joint_layout()
+            q_solution = [float(v) for v in (getattr(ik, "q", ()) or ())]
+            if len(q_solution) != len(indices) or not np.isfinite(np.asarray(q_solution, dtype=np.float64)).all():
+                message = f"IK 返回的关节角无效 (expected {len(indices)} finite values, got {q_solution!r})"
+                self._log("warn", f"{action} failed: {message}")
+                return {"ok": False, "action": action, "state": self.state_value, "reason": "pose_ik_failed", "message": message}
+            ik_info: dict[str, Any] = {
+                "position_error_m": float(getattr(ik, "position_error_m", 0.0) or 0.0),
+                "orientation_error_rad": float(getattr(ik, "orientation_error_rad", 0.0) or 0.0),
+                "sigma_min": float(getattr(ik, "sigma_min", 0.0) or 0.0),
+                "frame": str(getattr(ik, "frame", use_frame) or use_frame),
+            }
+            solver_info = getattr(ik, "solver_info", None)
+            if solver_info:
+                try:
+                    ik_info["solver_info"] = dict(solver_info)
+                except (TypeError, ValueError):
+                    pass
+            self._log(
+                "info",
+                f"move_pose ik pose={[round(v, 6) for v in pose_vec]} frame={use_frame} "
+                f"pos_err={ik_info['position_error_m']:.6f}m "
+                f"rot_err={ik_info['orientation_error_rad']:.6f}rad "
+                f"sigma_min={ik_info['sigma_min']:.6f}",
+            )
+            try:
+                result = controller.move_joint(
+                    q_solution,
+                    speed=speed,
+                    reason="move_pose",
+                    pose_meta={"pose": pose_vec, "frame": use_frame, "ik": ik_info},
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._log("error", f"move_pose failed: {exc}")
+                return {
+                    "ok": False,
+                    "action": action,
+                    "state": self.state_value,
+                    "reason": "driver_fault",
+                    "message": str(exc),
+                    "pose": pose_vec,
+                    "frame": use_frame,
+                    "ik": ik_info,
+                }
+            out: dict[str, Any] = {
+                "ok": bool(result.get("ok")),
+                "action": action,
+                "state": result.get("state", self.state_value),
+                "reason": result.get("reason"),
+                "message": result.get("message"),
+                "pose": pose_vec,
+                "frame": use_frame,
+                "orientation": orientation,
+                "ik": ik_info,
+            }
+            if out["ok"]:
+                out["target"] = result.get("target")
+                out["duration_s"] = result.get("duration_s")
+                out["speed"] = result.get("speed")
+                self._log(
+                    "info",
+                    f"move_pose target={[round(float(v), 6) for v in (result.get('target') or [])]}",
+                )
+            else:
+                self._log("warn", f"move_pose rejected: {out.get('reason')}: {out.get('message')}")
+            return out
+
+    def motion_info(self) -> dict[str, Any]:
+        """Compact motion capability/state summary for assistant ``get_status``."""
+        cfg = self.cfg
+        controller = self._controller
+        drv = self._drv
+        specs: tuple[Any, ...] = tuple(controller.actuation) if controller is not None else ()
+
+        if not specs:
+            if drv is None:
+                if self._probe_drv is None:
+                    try:
+                        self._probe_drv = self._driver_override or create_driver(
+                            cfg, read_only=self.dry_run
+                        )
+                    except Exception:  # noqa: BLE001 - status must never fail
+                        self._probe_drv = None
+                drv = self._probe_drv
+            if drv is not None:
+                try:
+                    specs = tuple(drv.actuation_spec())
+                except Exception:  # noqa: BLE001
+                    specs = ()
+
+        indices = [i for i, a in enumerate(specs) if getattr(a, "kind", "joint") == "joint"]
+        joint_names = [str(getattr(specs[i], "name", f"joint{i}")) for i in indices]
+        joint_limits = [
+            [float(getattr(specs[i], "lower", 0.0)), float(getattr(specs[i], "upper", 0.0))]
+            for i in indices
+        ]
+        max_velocities = [
+            float(getattr(specs[i], "max_velocity", cfg.station.max_speed)) for i in indices
+        ]
+        speed_limit = float(cfg.station.max_speed)
+        if max_velocities:
+            speed_limit = min(speed_limit, min(max_velocities))
+
+        q: list[float] | None = None
+        if controller is not None and indices:
+            with self._state_lock:
+                q_vec = np.asarray(self._q, dtype=np.float64).reshape(-1).copy()
+            if q_vec.size == len(specs):
+                vals = q_vec[indices]
+            elif q_vec.size == len(indices):
+                vals = q_vec
+            else:
+                vals = None
+            if vals is not None and np.isfinite(vals).all():
+                q = [float(v) for v in vals]
+
+        ctrl_cfg = self._ctrl_cfg
+        home_speed = float(
+            getattr(ctrl_cfg, "home_speed", None)
+            if ctrl_cfg is not None
+            else getattr(cfg.station, "home_speed", ControlConfig().home_speed)
+        )
+        info: dict[str, Any] = {
+            "dry_run": self.dry_run,
+            "joint_names": joint_names,
+            "q": q,
+            "joint_limits": joint_limits,
+            "speed_limit": speed_limit,
+            "default_speed": float(min(home_speed, cfg.station.max_speed)),
+        }
+        guard = self._start_guard_message()
+        can_move = (not self.dry_run) and (controller is not None or guard is None)
+
+        solver = None
+        if drv is not None:
+            get_solver = getattr(drv, "pose_ik_solver", None)
+            if callable(get_solver):
+                try:
+                    solver = get_solver()
+                except Exception:  # noqa: BLE001
+                    solver = None
+        pose_ik_available = False
+        pose_frames: list[str] = []
+        default_frame: str | None = None
+        if solver is not None:
+            pose_frames = [str(f) for f in (getattr(solver, "frames", ()) or ())]
+            default_frame = getattr(solver, "default_frame", None) or (
+                pose_frames[0] if pose_frames else None
+            )
+            probe = getattr(solver, "available", None)
+            if callable(probe):
+                try:
+                    ok, _reason = probe()
+                    pose_ik_available = bool(ok)
+                except Exception:  # noqa: BLE001
+                    pose_ik_available = False
+            else:
+                pose_ik_available = True
+
+        end_effector: dict[str, Any] | None = None
+        if pose_ik_available and solver is not None and q is not None and len(q) == len(joint_names):
+            try:
+                fk_vals = [float(v) for v in solver.fk(q, frame=default_frame)]
+                if len(fk_vals) >= 6 and np.isfinite(fk_vals[:6]).all():
+                    end_effector = {"frame": default_frame, "pose": fk_vals[:6]}
+            except Exception:  # noqa: BLE001
+                end_effector = None
+
+        info.update(
+            {
+                "pose_ik_available": bool(pose_ik_available),
+                "pose_frames": pose_frames,
+                "pose_default_frame": default_frame,
+                "end_effector": end_effector,
+                "can_move_joint": bool(can_move and bool(indices)),
+                "can_move_pose": bool(can_move and pose_ik_available),
+            }
+        )
+        return info
 
     # -- model selection / switching ------------------------------------------------
 

@@ -221,6 +221,15 @@ class RobotDriver(ABC):
             )
         self.ramp_to(arr, max_vel=max_vel, settle_s=settle_s)
 
+    def pose_ik_solver(self):
+        """Optional local pose IK/FK capability (see ``station.kinematics``).
+
+        Drivers without a local kinematics model keep the default ``None``;
+        point-to-point ``move_joint`` still works and ``move_pose`` reports
+        ``pose_ik_unavailable``.
+        """
+        return None
+
     def capabilities(self) -> dict[str, Any]:
         """JSON-serializable driver + embodiment capability snapshot."""
         caps = self.describe().to_capabilities()
@@ -230,6 +239,13 @@ class RobotDriver(ABC):
             caps["actuators"] = [spec.to_dict() for spec in self.actuation_spec()]
         except Exception:  # noqa: BLE001 - capability snapshot must stay JSON-safe
             caps["actuators"] = []
+        try:
+            solver = self.pose_ik_solver()
+            caps["pose_ik"] = solver is not None
+            caps["pose_frames"] = [str(f) for f in getattr(solver, "frames", ()) or ()]
+        except Exception:  # noqa: BLE001 - capability snapshot must stay JSON-safe
+            caps["pose_ik"] = False
+            caps["pose_frames"] = []
         return caps
 
     def scene_snapshot(self):

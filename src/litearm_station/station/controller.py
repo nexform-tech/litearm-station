@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import enum
 import time
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -179,6 +180,8 @@ class StationController:
                 f"postprocess level_offset width must match action_dim {self.action_dim}"
             )
         self._filtered_target = self.ready.copy()
+        # Target held while IDLE: starts at ready/home and follows move_joint targets.
+        self.hold_target = self.ready.copy()
         self.chunk_player = ChunkPlayer(
             ChunkConfig(
                 hold_s=float(getattr(cfg, "chunk_hold_s", 0.2)),
@@ -212,6 +215,7 @@ class StationController:
         self.chunk_player.reset()
         self._filtered_target = self.ready.copy()
         self.target = self.ready.copy()
+        self.hold_target = self.ready.copy()
         self.last_contract_action[:] = 0.0
         self.last_action_feedback = self.ready.copy()
 
@@ -272,10 +276,12 @@ class StationController:
             else:
                 self.driver.ramp_to(self.ready[: self.joint_count], max_vel=vel)
             self.target = self.ready.copy()
+            self.hold_target = self.ready.copy()
         elif mode == "hold":
             _, pos, _ = self.driver.read_actuation()
             self.driver.write_actuation(np.asarray(pos, dtype=np.float64), now=self.clock())
             self.target = np.asarray(pos, dtype=np.float64).copy()
+            self.hold_target = self.target.copy()
         elif mode == "off":
             self.driver.torque_off()
         else:
@@ -355,6 +361,7 @@ class StationController:
         else:
             self.driver.ramp_to(self.ready[: self.joint_count], max_vel=vel)
         self.target = self.ready.copy()
+        self.hold_target = self.ready.copy()
         self._filtered_target = self.ready.copy()
         self.last_action_feedback = self.ready.copy()
         self.chunk_player.reset()
@@ -365,11 +372,201 @@ class StationController:
     def reset(self) -> None:
         self._filtered_target = self.ready.copy()
         self.target = self.ready.copy()
+        self.hold_target = self.ready.copy()
         self.last_action_feedback = self.ready.copy()
         self.chunk_player.reset()
         self.last_contract_action[:] = 0.0
         self.state = StationState.IDLE
         self.reason = "reset"
+
+    def joint_layout(self) -> tuple[list[int], list[str]]:
+        """Actuator indices and names of the joint actuators (actuation-spec order)."""
+        indices = [
+            i for i, spec in enumerate(self.actuation) if getattr(spec, "kind", "joint") == "joint"
+        ]
+        names = [
+            str(getattr(self.actuation[i], "name", f"joint{i}")) for i in indices
+        ]
+        return indices, names
+
+    @staticmethod
+    def _motion_result(
+        ok: bool,
+        action: str,
+        reason: str,
+        message: str,
+        *,
+        state: str,
+        target_values: Sequence[float] | None = None,
+        duration_s: float | None = None,
+    ) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "ok": bool(ok),
+            "action": action,
+            "state": state,
+            "reason": reason,
+            "message": message,
+        }
+        if target_values is not None:
+            out["target"] = [float(v) for v in target_values]
+        if duration_s is not None:
+            out["duration_s"] = round(float(duration_s), 6)
+        return out
+
+    def move_joint(
+        self,
+        joints: Sequence[float] | Mapping[str, float],
+        *,
+        speed: float | None = None,
+        reason: str = "move_joint",
+        pose_meta: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Move the arm to absolute joint targets in joint space.
+
+        ``joints`` is either a full sequence in actuation-spec joint order or a
+        mapping of joint name -> angle (rad); unspecified joints keep their
+        current ``hold_target`` value.  Non-joint actuators (e.g. grippers) keep
+        their current ``hold_target`` target.  The motion is executed by
+        ``driver.ramp_to_actuation``; on completion the controller stays IDLE
+        and holds the new target.
+        """
+        action = str(reason or "move_joint")
+
+        def fail(code: str, message: str) -> dict[str, Any]:
+            return self._motion_result(False, action, code, message, state=self.state.value)
+
+        if self.dry_run:
+            return fail("dry_run", "dry-run: motion commands are disabled")
+        if self.state == StationState.ERROR:
+            return fail(
+                "state_not_ready",
+                f"controller is in ERROR state ({self.reason}); reset first",
+            )
+        if self.state not in (StationState.IDLE, StationState.SAFE_STOP):
+            return fail(
+                "state_not_ready",
+                f"controller is {self.state.value}; stop before point-to-point motion",
+            )
+
+        indices, names = self.joint_layout()
+        if not indices:
+            return fail("invalid_target", "driver exposes no joint actuators")
+
+        target = self.hold_target.copy()
+        if isinstance(joints, Mapping):
+            unknown = sorted(str(k) for k in joints if k not in names)
+            if unknown:
+                return fail(
+                    "invalid_target",
+                    f"unknown joint name(s) {unknown}; known joints: {names}",
+                )
+            requested: dict[str, Any] = {str(k): v for k, v in joints.items()}
+        elif isinstance(joints, (str, bytes)):
+            return fail(
+                "invalid_target",
+                "joints must be a list of angles (rad) or a mapping of joint name -> angle",
+            )
+        else:
+            try:
+                seq = list(joints)
+            except TypeError:
+                return fail(
+                    "invalid_target",
+                    "joints must be a list of angles (rad) or a mapping of joint name -> angle",
+                )
+            if len(seq) != len(indices):
+                return fail(
+                    "invalid_target",
+                    f"expected {len(indices)} joint values for {names}, got {len(seq)}",
+                )
+            requested = {name: value for name, value in zip(names, seq)}
+
+        for name, raw in requested.items():
+            if isinstance(raw, bool):
+                return fail("invalid_target", f"joint {name} value must be a number")
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                return fail("invalid_target", f"joint {name} value is not a number: {raw!r}")
+            if not np.isfinite(value):
+                return fail("invalid_target", f"joint {name} value is not finite: {raw!r}")
+            idx = indices[names.index(name)]
+            lo = float(self.limits[idx, 0])
+            hi = float(self.limits[idx, 1])
+            if value < lo or value > hi:
+                return fail(
+                    "out_of_limits",
+                    f"{name}={value:.6f} rad is outside limits [{lo:.6f}, {hi:.6f}] rad",
+                )
+            target[idx] = value
+
+        speed_cap = min(float(self.cfg.max_speed), float(np.min(self.max_velocities[indices])))
+        if speed is None:
+            use_speed = min(float(self.cfg.home_speed), float(self.cfg.max_speed))
+        else:
+            if isinstance(speed, bool):
+                return fail("invalid_speed", f"speed must be a positive number (rad/s), got {speed!r}")
+            try:
+                use_speed = float(speed)
+            except (TypeError, ValueError):
+                return fail("invalid_speed", f"speed must be a positive number (rad/s), got {speed!r}")
+            if not np.isfinite(use_speed) or use_speed <= 0:
+                return fail("invalid_speed", f"speed must be > 0 rad/s, got {speed!r}")
+            if use_speed > speed_cap + 1e-9:
+                return fail(
+                    "invalid_speed",
+                    f"speed {use_speed:.3f} rad/s exceeds limit {speed_cap:.3f} rad/s",
+                )
+        if not np.isfinite(use_speed) or use_speed <= 0:
+            use_speed = speed_cap
+        use_speed = min(use_speed, speed_cap)
+
+        estop_gen = self._estop_generation
+        prev_state = self.state
+        prev_reason = self.reason
+        started = time.monotonic()
+        ramp = getattr(self.driver, "ramp_to_actuation", None)
+        try:
+            if callable(ramp):
+                ramp(target, max_vel=use_speed)
+            else:  # pragma: no cover - legacy joint-only driver
+                self.driver.ramp_to(target[: self.joint_count], max_vel=use_speed)
+        except Exception as exc:  # noqa: BLE001 - surface driver failure as structured result
+            return fail("driver_fault", f"driver ramp failed: {exc}")
+
+        interrupted = (
+            self._estop_generation != estop_gen
+            or self.state != prev_state
+            or (prev_state == StationState.SAFE_STOP and self.reason != prev_reason)
+        )
+        if interrupted:
+            return fail(
+                "estop_interrupted",
+                "motion interrupted by safety stop: "
+                f"state={self.state.value} reason={self.reason}",
+            )
+
+        self.target = target.copy()
+        self._filtered_target = target.copy()
+        self.last_action_feedback = target.copy()
+        self.hold_target = target.copy()
+        self.chunk_player.reset()
+        self.last_contract_action[:] = 0.0
+        self.state = StationState.IDLE
+        self.reason = action
+        result = self._motion_result(
+            True,
+            action,
+            action,
+            action,
+            state=self.state.value,
+            target_values=target[indices],
+            duration_s=time.monotonic() - started,
+        )
+        result["speed"] = float(use_speed)
+        if pose_meta:
+            result["pose_meta"] = dict(pose_meta)
+        return result
 
     # -- control step --------------------------------------------------------------
 
@@ -478,6 +675,21 @@ class StationController:
             chunk_phase=chunk_phase,
         )
 
+    def _hold_target(self, now: float, reason: str = "") -> StepResult:
+        """Hold ``self.hold_target`` while IDLE (home/ready after reset, last move target after move_joint)."""
+        target = self.hold_target.copy()
+        if not self.dry_run and hasattr(self.driver, "write_actuation"):
+            self.driver.write_actuation(target, now=now)
+        self.target = target.copy()
+        self._filtered_target = target.copy()
+        self.last_action_feedback = target.copy()
+        self.last_contract_action[:] = 0.0
+        self.last_tick = now
+        self.last_command = now
+        return StepResult(
+            state=self.state.value, target=self.target.copy(), active=False, reason=reason
+        )
+
     def _hold_ready(self, now: float, reason: str = "") -> StepResult:
         if not self.dry_run and hasattr(self.driver, "write_actuation"):
             self.driver.write_actuation(self.ready, now=now)
@@ -564,7 +776,7 @@ class StationController:
 
         if self.state != StationState.RUNNING:
             if self.state == StationState.IDLE:
-                self._hold_ready(now)
+                self._hold_target(now)
                 return StepResult(state=self.state.value, target=self.target.copy(), reason=self.reason)
             self.last_command = now
             return StepResult(state=self.state.value, target=self.target.copy(), reason=self.reason)

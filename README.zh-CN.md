@@ -65,7 +65,10 @@ litearm setup --serial <稳定序列号> --name ...   # 绑定并自动保存 de
 本地直连厂商调试（仅开发）：在 `station.yaml` 显式设置 `assistant.base_url` 与
 `assistant.allow_direct: true`，并把厂商 Key 写入 `~/.litearm/credentials` 的
 `LITEARM_ASSISTANT_API_KEY`；默认 `allow_direct: false` 不会读取该 Key。工具：`get_status` /
-`estop` / `stop` 直接执行；`start` / `home` / `reset` 需前端确认；dry-run 下运动类工具不执行。
+`estop` / `stop` 直接执行；`start` / `home` / `reset` / `move_joint` / `move_pose` 需前端确认；dry-run 下运动类工具不执行。
+`move_joint` 为关节空间绝对弧度目标；`move_pose` 为末端笛卡尔位姿（米/弧度，基座系，SDK extrinsic XYZ rpy），
+通过 LiteArm SDK 本地 IK（可选 extra `litearm-driver-litearm[ik]`，需要 Pinocchio）解算后交给站内控制器执行；
+缺少 Pinocchio 时 `move_pose` 返回 `pose_ik_unavailable`，`move_joint` 不受影响。
 会话保存于 `~/.litearm/assistant/sessions.db`。
 
 ## 文档

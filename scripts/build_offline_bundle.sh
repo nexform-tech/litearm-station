@@ -45,7 +45,10 @@ for pyver in "${PYVERS[@]}"; do
   dest="$OUT/wheelhouse/$tag"
   mkdir -p "$dest"
   echo "[bundle] downloading offline wheelhouse for $tag ($PLATFORM) -> $dest"
-  "$PY" -m pip download \
+  # Try with the optional IK extra (Pinocchio local FK/IK for move_pose) first; if no
+  # binary wheel exists for this platform/Python, fall back to the plain driver so the
+  # bundle still installs (move_pose then reports pose_ik_unavailable at runtime).
+  if ! "$PY" -m pip download \
     --only-binary=:all: \
     --platform "$PLATFORM" \
     --python-version "$pyver" \
@@ -55,9 +58,24 @@ for pyver in "${PYVERS[@]}"; do
     --find-links "$dest" \
     --dest "$dest" \
     "litearm-station[gui,assistant]==0.1.0" \
-    "litearm-driver-litearm[real]==0.1.0" \
+    "litearm-driver-litearm[real,ik]==0.1.0" \
     "litearm-python==2.5.0" \
-    "litegrip-python==0.0.0"
+    "litegrip-python==0.0.0"; then
+    echo "[bundle] warning: IK extra unavailable for $tag/$PLATFORM; bundling without Pinocchio (move_pose will report pose_ik_unavailable)" >&2
+    "$PY" -m pip download \
+      --only-binary=:all: \
+      --platform "$PLATFORM" \
+      --python-version "$pyver" \
+      --implementation cp \
+      --abi "$abi" \
+      --find-links "$OUT/wheels" \
+      --find-links "$dest" \
+      --dest "$dest" \
+      "litearm-station[gui,assistant]==0.1.0" \
+      "litearm-driver-litearm[real]==0.1.0" \
+      "litearm-python==2.5.0" \
+      "litegrip-python==0.0.0"
+  fi
 done
 
 cp "$ROOT/scripts/install_offline_bundle.sh" "$OUT/install.sh"

@@ -19,7 +19,7 @@ GUI daemon、设备注册、心跳与租约管理，并通过官方 `dreamlabs-c
 | `packages/litearm-driver-so101` | SO-101 驱动 | 核心 |
 | `packages/litearm-driver-litearm-mujoco` | 仅本地保留的 MuJoCo 仿真驱动、相机与资产（不提交） | 核心、真机驱动、MuJoCo |
 | `sdk/litearm-python`、`sdk/litegrip-python` | 通过 `make sdk` 安装的钉住版本 SDK submodule | git submodule |
-| `src/litearm_station/assistant` | 对话模块后端：SSE 流式输出、SQLiteSession 会话存储（`~/.litearm/assistant/`）、OpenAI 兼容聊天 Provider 与基于 Agents SDK 的工具调用 harness（get_status/estop/stop 直接执行；start/home/reset 需确认） | 核心、`sse-starlette`（GUI extra）、`openai` + `openai-agents`（assistant extra） |
+| `src/litearm_station/assistant` | 对话模块后端：SSE 流式输出、SQLiteSession 会话存储（`~/.litearm/assistant/`）、OpenAI 兼容聊天 Provider 与基于 Agents SDK 的工具调用 harness（get_status/estop/stop 直接执行；start/home/reset/move_joint/move_pose 需确认；move_pose 的本地 IK 由驱动可选能力 `pose_ik_solver()` 提供） | 核心、`sse-starlette`（GUI extra）、`openai` + `openai-agents`（assistant extra） |
 | `ui` | 打包进 `ui_dist.zip` 的 React 前端（主控台页：对话模块位于主控台上方，相机画面在对话模块内） | Node.js、pnpm |
 
 ## 数据流

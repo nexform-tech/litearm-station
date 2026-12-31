@@ -11,6 +11,8 @@ dependencies = ["numpy>=1.24", "PyYAML>=6", "litearm-station>=0.1.0,<0.2.0"]
 
 [project.optional-dependencies]
 real = ["pyserial>=3.5"]
+# Local pose FK/IK for move_pose (Pinocchio model shipped with the LiteArm SDK).
+ik = ["litearm-python[robotics]"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

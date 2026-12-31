@@ -21,7 +21,7 @@ plugins.
 | `packages/litearm-driver-so101` | SO-101 driver | core |
 | `packages/litearm-driver-litearm-mujoco` | Optional local-only MuJoCo simulation driver, camera, and assets (not committed) | core, real driver, MuJoCo |
 | `sdk/litearm-python`, `sdk/litegrip-python` | Pinned SDK git submodules installed with `make sdk` | git submodules |
-| `src/litearm_station/assistant` | Chat dialog backend: SSE streaming, SQLiteSession history under `~/.litearm/assistant/`, OpenAI-compatible chat provider and Agents SDK tool-calling harness (get_status/estop/stop safe; start/home/reset confirm-gated) | core, `sse-starlette` (GUI extra), `openai` + `openai-agents` (assistant extra) |
+| `src/litearm_station/assistant` | Chat dialog backend: SSE streaming, SQLiteSession history under `~/.litearm/assistant/`, OpenAI-compatible chat provider and Agents SDK tool-calling harness (get_status/estop/stop safe; start/home/reset/move_joint/move_pose confirm-gated; move_pose local IK comes from the driver's optional `pose_ik_solver()` capability) | core, `sse-starlette` (GUI extra), `openai` + `openai-agents` (assistant extra) |
 | `ui` | React frontend bundled into `ui_dist.zip` (control page: assistant module above the main console; camera view inside the assistant module) | Node.js, pnpm |
 
 ## Data flow

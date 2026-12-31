@@ -97,6 +97,8 @@ class LitearmArmDriver(ArmDriver):
             "scale_mm": float(gripper_cfg.get("scale_mm", 42.5)),
             "invert": bool(gripper_cfg.get("invert", False)),
         }
+        self._pose_solver = None
+        self._kin_arm = None
         self._gripper_backend = None
         self._gripper_pos = float(
             np.clip(gripper_cfg.get("home", 0.0), self.gripper_cfg["lower"], self.gripper_cfg["upper"])
@@ -352,6 +354,38 @@ class LitearmArmDriver(ArmDriver):
         if self._driver is None:
             return None
         return getattr(self._driver, "fault_reason", None)
+
+    # -- local pose IK capability -------------------------------------------------
+
+    def _pose_arm(self):
+        """Return the SDK ``Arm`` whose TCP offset/kinematics state to use.
+
+        Prefers the live hardware session (real or read-only); before the first
+        open it falls back to a standalone, unconnected ``Arm`` instance which
+        only carries the SDK's local URDF model (zero TCP offset, like the real
+        driver).
+        """
+        if self._driver is not None:
+            arm = getattr(self._driver, "arm", None)
+            if arm is not None:
+                return arm
+        if self._sdk_arm is not None:
+            return self._sdk_arm
+        if self._kin_arm is None:
+            from litearm import Arm  # lazy: optional SDK dependency
+
+            self._kin_arm = Arm()
+        return self._kin_arm
+
+    def pose_ik_solver(self):
+        if self._pose_solver is None:
+            from .kinematics import LitearmPoseIKSolver
+
+            joint_count = sum(
+                1 for spec in self.actuation_spec() if getattr(spec, "kind", "joint") == "joint"
+            )
+            self._pose_solver = LitearmPoseIKSolver(self._pose_arm, joint_count=joint_count)
+        return self._pose_solver
 
 
 def _legacy_options(ctx: DriverContext) -> dict:

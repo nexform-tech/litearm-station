@@ -138,7 +138,7 @@ litearm gui --fake-driver --no-open --http-port 8765
 - `live.enabled: true` 时经 `dream.LiveViewClient` 连到推理中继 `/live/robot`，推送相机画面与状态；
 - 页面：`/control`（顶部对话模块 + 主控台）、`/devices`、`/settings`；仅绑定 loopback，`/ws` 校验 loopback Host/同源 Origin；
 - 对话模块：daemon 提供 `/api/assistant/{meta,new,chat,confirm}` 与 `/api/assistant/sessions/{id}`（SSE 流式，会话存 `~/.litearm/assistant/sessions.db`，Agents SDK `SQLiteSession`）；
-- 模型：OpenAI 兼容 `/chat/completions` 端点，经 `openai-agents`（`Agent` / `Runner.run_streamed` / `function_tool`）执行工具调用；工具仅限 `get_status` / `estop` / `stop`（直接执行）与 `start` / `home` / `reset`（前端确认后经 `StationService.command` 执行，dry-run 下不运动）；
+- 模型：OpenAI 兼容 `/chat/completions` 端点，经 `openai-agents`（`Agent` / `Runner.run_streamed` / `function_tool`）执行工具调用；工具仅限 `get_status` / `estop` / `stop`（直接执行）与 `start` / `home` / `reset`（前端确认后经 `StationService.command` 执行）以及点位运动 `move_joint` / `move_pose`（前端确认后经 `StationService.move_joint` / `move_pose` 执行，dry-run 下不运动）；`move_pose` 使用 LiteArm SDK 本地 IK（可选 extra `litearm-driver-litearm[ik]`，需要 Pinocchio），缺失时返回 `pose_ik_unavailable`；
 - 启用方式：对话默认开启并经平台网关调用（`{gateway_url}/v1/assistant/chat/completions`，设备 token 鉴权，
   厂商 Key 只存在平台）；发布包已内置 assistant 依赖。源码环境安装：`python3 -m pip install -e ".[assistant]"`。
   默认 `~/.litearm/station.yaml` 的 `assistant` 配置：

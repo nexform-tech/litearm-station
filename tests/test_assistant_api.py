@@ -62,6 +62,7 @@ class StubStation:
         self.device_id = device_id
         self.dry_run = dry_run
         self.commands: list[str] = []
+        self.move_calls: list[tuple[str, dict[str, Any]]] = []
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -79,6 +80,47 @@ class StubStation:
         self.commands.append(action)
         state = "safe_stop" if action in ("estop", "stop") else "idle"
         return {"ok": True, "action": action, "state": state, "message": f"{action} ok"}
+
+    def move_joint(self, **kwargs: Any) -> dict[str, Any]:
+        self.move_calls.append(("move_joint", kwargs))
+        return {
+            "ok": True,
+            "action": "move_joint",
+            "state": "idle",
+            "reason": "move_joint",
+            "message": "move_joint",
+            "target": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        }
+
+    def move_pose(self, pose: Any, *, frame: str | None = None, speed: float | None = None) -> dict[str, Any]:
+        self.move_calls.append(("move_pose", {"pose": pose, "frame": frame, "speed": speed}))
+        return {
+            "ok": True,
+            "action": "move_pose",
+            "state": "idle",
+            "reason": "move_pose",
+            "message": "move_pose",
+            "target": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "pose": [0.3, 0.0, 0.4, 0.0, 0.0, 0.0],
+            "frame": frame or "tool",
+            "ik": {"position_error_m": 0.0, "orientation_error_rad": 0.0, "sigma_min": 0.1},
+        }
+
+    def motion_info(self) -> dict[str, Any]:
+        return {
+            "dry_run": self.dry_run,
+            "joint_names": ["joint1", "joint2", "joint3", "joint4", "joint5", "joint6", "joint7"],
+            "q": [0.0, -0.1, 0.0, -0.2, 0.0, 0.1, 0.0],
+            "joint_limits": [[-3.14, 3.14]] * 7,
+            "speed_limit": 0.5,
+            "default_speed": 0.35,
+            "pose_ik_available": True,
+            "pose_frames": ["tool", "flange"],
+            "pose_default_frame": "tool",
+            "end_effector": {"frame": "tool", "pose": [0.3, 0.0, 0.4, 0.0, 0.0, 0.0]},
+            "can_move_joint": not self.dry_run,
+            "can_move_pose": not self.dry_run,
+        }
 
 
 class ChunkProvider:
@@ -755,7 +797,10 @@ class AgentProviderTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first["messages"][0]["role"], "system")
         self.assertIn("LiteArm", first["messages"][0]["content"])
         tool_names = {tool["function"]["name"] for tool in first["tools"]}
-        self.assertEqual(tool_names, {"get_status", "estop", "stop", "start", "home", "reset"})
+        self.assertEqual(
+            tool_names,
+            {"get_status", "estop", "stop", "start", "home", "reset", "move_joint", "move_pose"},
+        )
         second = server.requests[1]
         self.assertEqual(second["messages"][-1]["role"], "tool")
         self.assertIn("idle", str(second["messages"][-1]["content"]))
@@ -856,6 +901,156 @@ class AgentProviderTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("dry-run", emitted[1]["data"]["summary"])
         self.assertEqual(station.commands, [])
         self.assertEqual(emitted[-1]["event"], "done")
+
+    async def _run_move_tool(self, tool: str, arguments: dict[str, Any], approved: bool = True):
+        station = StubStation()
+        payload = json.dumps(arguments)
+        server = self._server(
+            lambda body: server.tool_call_stream(tool, payload)
+            if body["messages"][-1]["role"] == "user"
+            else server.text_stream(["完成"])
+        )
+        service = self._service(server, station)
+        cid = service.new_conversation()["conversation_id"]
+        turn = await service.begin_turn(cid, f"请{tool}")
+        emitted: list[dict[str, Any]] = []
+        confirm_seen = asyncio.Event()
+
+        async def consume():
+            async for event in service.stream_turn(turn):
+                emitted.append(event)
+                if event["event"] == "confirm_required":
+                    confirm_seen.set()
+
+        task = asyncio.create_task(consume())
+        partial_rpy = any(arguments.get(k) is not None for k in ("roll", "pitch", "yaw")) and not all(
+            arguments.get(k) is not None for k in ("roll", "pitch", "yaw")
+        )
+        if partial_rpy:
+            await asyncio.wait_for(task, timeout=5)
+            return emitted, station, server
+        await asyncio.wait_for(confirm_seen.wait(), timeout=5)
+        confirm = next(e for e in emitted if e["event"] == "confirm_required")
+        service.confirm(cid, confirm["data"]["call_id"], approved)
+        await asyncio.wait_for(task, timeout=5)
+        return emitted, station, server
+
+    async def test_move_joint_tool_confirm_payload_and_execution(self) -> None:
+        args = {"joints": {"joint1": 0.2, "joint4": -0.1}, "speed": 0.2}
+        emitted, station, _server = await self._run_move_tool("move_joint", args, True)
+        names = [e["event"] for e in emitted]
+        self.assertEqual(names[:3], ["tool_call", "confirm_required", "tool_result"])
+        call_event = emitted[0]
+        self.assertEqual(call_event["data"]["name"], "move_joint")
+        self.assertEqual(call_event["data"]["risk"], "confirm")
+        self.assertEqual(call_event["data"]["args"], args)
+        confirm = emitted[1]["data"]
+        self.assertEqual(confirm["name"], "move_joint")
+        self.assertEqual(confirm["args"], args)
+        self.assertIn("关节目标", confirm["description"])
+        self.assertIn("0.2", confirm["description"])
+        self.assertTrue(emitted[2]["data"]["ok"])
+        self.assertEqual(
+            station.move_calls,
+            [("move_joint", {"joints": {"joint1": 0.2, "joint4": -0.1}, "speed": 0.2})],
+        )
+
+    async def test_move_joint_tool_list_form_and_rejection(self) -> None:
+        joints = [0.0, -0.1, 0.0, -0.2, 0.0, 0.1, 0.0]
+        emitted, station, _server = await self._run_move_tool("move_joint", {"joints": joints}, False)
+        self.assertEqual(station.move_calls, [])
+        result = next(e for e in emitted if e["event"] == "tool_result")
+        self.assertFalse(result["data"]["ok"])
+        self.assertIn("取消", result["data"]["summary"])
+        # Same arguments approved -> called with the list form.
+        emitted, station, _server = await self._run_move_tool("move_joint", {"joints": joints}, True)
+        self.assertEqual(station.move_calls, [("move_joint", {"joints": joints})])
+
+    async def test_move_joint_dry_run_skips_confirmation(self) -> None:
+        station = StubStation(dry_run=True)
+        payload = json.dumps({"joints": {"joint1": 0.2}})
+        server = self._server(
+            lambda body: server.tool_call_stream("move_joint", payload)
+            if body["messages"][-1]["role"] == "user"
+            else server.text_stream(["只读模式"])
+        )
+        service = self._service(server, station)
+        cid = service.new_conversation()["conversation_id"]
+        turn = await service.begin_turn(cid, "移动到关节 1 = 0.2")
+        emitted = [event async for event in service.stream_turn(turn)]
+        names = [e["event"] for e in emitted]
+        self.assertNotIn("confirm_required", names)
+        self.assertEqual(names[:2], ["tool_call", "tool_result"])
+        self.assertFalse(emitted[1]["data"]["ok"])
+        self.assertIn("dry-run", emitted[1]["data"]["summary"])
+        self.assertEqual(station.move_calls, [])
+
+    async def test_move_pose_tool_confirm_payload_keep_orientation(self) -> None:
+        args = {"x": 0.3, "y": 0.0, "z": 0.4}
+        emitted, station, _server = await self._run_move_tool("move_pose", args, True)
+        confirm = emitted[1]["data"]
+        self.assertEqual(confirm["name"], "move_pose")
+        self.assertEqual(confirm["args"], args)
+        self.assertIn("保持当前姿态", confirm["description"])
+        self.assertEqual(
+            station.move_calls,
+            [("move_pose", {"pose": {"x": 0.3, "y": 0.0, "z": 0.4}, "frame": None, "speed": None})],
+        )
+
+    async def test_move_pose_tool_full_pose_frame_and_speed(self) -> None:
+        args = {
+            "x": 0.3,
+            "y": 0.0,
+            "z": 0.4,
+            "roll": 3.14,
+            "pitch": 0.0,
+            "yaw": 0.0,
+            "frame": "flange",
+            "speed": 0.15,
+        }
+        emitted, station, _server = await self._run_move_tool("move_pose", args, True)
+        confirm = emitted[1]["data"]
+        self.assertEqual(confirm["args"], args)
+        self.assertIn("rpy", confirm["description"])
+        self.assertIn("flange", confirm["description"])
+        pose = {k: args[k] for k in ("x", "y", "z", "roll", "pitch", "yaw")}
+        self.assertEqual(
+            station.move_calls,
+            [("move_pose", {"pose": pose, "frame": "flange", "speed": 0.15})],
+        )
+
+    async def test_move_pose_tool_rejects_partial_rpy(self) -> None:
+        args = {"x": 0.3, "y": 0.0, "z": 0.4, "roll": 0.1}
+        emitted, station, _server = await self._run_move_tool("move_pose", args, True)
+        names = [e["event"] for e in emitted]
+        self.assertNotIn("confirm_required", names)
+        result = next(e for e in emitted if e["event"] == "tool_result")
+        self.assertFalse(result["data"]["ok"])
+        self.assertIn("roll", result["data"]["summary"])
+        self.assertEqual(station.move_calls, [])
+
+    async def test_get_status_includes_motion_info(self) -> None:
+        station = StubStation()
+        server = self._server(
+            lambda body: server.tool_call_stream("get_status")
+            if body["messages"][-1]["role"] == "user"
+            else server.text_stream(["空闲"])
+        )
+        service = self._service(server, station)
+        cid = service.new_conversation()["conversation_id"]
+        turn = await service.begin_turn(cid, "状态")
+        emitted = [event async for event in service.stream_turn(turn)]
+        self.assertEqual(emitted[0]["event"], "tool_call")
+        tool_payload = json.loads(str(server.requests[1]["messages"][-1]["content"]))
+        self.assertIn("joint_names", tool_payload)
+        self.assertIn("joint_limits", tool_payload)
+        self.assertIn("speed_limit", tool_payload)
+        self.assertTrue(tool_payload["pose_ik_available"])
+        self.assertEqual(tool_payload["pose_frames"], ["tool", "flange"])
+        self.assertIn("end_effector", tool_payload)
+        self.assertTrue(tool_payload["can_move_joint"])
+        self.assertTrue(tool_payload["can_move_pose"])
+        self.assertEqual(tool_payload["q"], [0.0, -0.1, 0.0, -0.2, 0.0, 0.1, 0.0])
 
     async def test_cancel_while_awaiting_confirmation_releases_conversation(self) -> None:
         station = StubStation()
