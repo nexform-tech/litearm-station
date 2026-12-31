@@ -407,6 +407,42 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(saved.robot.id, "dev_1")
         svc.shutdown()
 
+    def test_home_opens_arm_without_policy_model(self) -> None:
+        cfg = make_cfg()
+        cfg.driver.mode = "real"
+        cfg.driver.plugin = ""
+        client = FakePlatformClient()
+        client.devices["dev_1"] = {"id": "dev_1", "serial": "LA4-A-001", "name": "Test Arm", "model": "LiteArm V4"}
+        driver = FakeArmDriver(max_joint_speed=0.5)
+
+        def fail_policy():
+            raise RunnerError("no VLA model configured")
+
+        svc = StationService(
+            cfg,
+            self.creds,
+            cfg_path=self.tmp / "station.yaml",
+            creds_path=self.tmp / "credentials",
+            client=client,
+            driver=driver,
+            policy_factory=fail_policy,
+        )
+        svc.start()
+        try:
+            self.assertFalse(driver._opened)
+            home = svc.command("home")
+            self.assertTrue(home["ok"], home)
+            self.assertTrue(driver._opened)
+            self.assertEqual(svc.snapshot()["station"]["state"], "idle")
+            # start still requires the VLA policy, but the arm stays connected after it fails
+            started = svc.command("start")
+            self.assertFalse(started["ok"])
+            self.assertIn("policy open failed", started["message"])
+            self.assertTrue(driver._opened)
+            self.assertTrue(svc.command("estop")["ok"])
+        finally:
+            svc.shutdown()
+
     def test_real_driver_opens_lazily_while_station_stays_online(self) -> None:
         cfg = make_cfg()
         cfg.driver.mode = "real"

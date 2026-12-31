@@ -27,16 +27,23 @@ trap 'rm -rf "$WORK"' EXIT
   --collect-all litearm_driver_litearm \
   --collect-all litearm \
   --collect-all litegrip \
-  --collect-all dreamlabs_client \
+  --collect-submodules dream \
+  --collect-submodules shared \
   --collect-all fastapi --collect-all starlette --collect-all anyio \
   --collect-all uvicorn --collect-all sse_starlette \
   --collect-all pydantic --collect-all pydantic_core \
-  --collect-all openai --collect-all agents \
-  --collect-all av --collect-all cv2 --collect-all websockets --collect-all yaml \
+  --collect-submodules openai --collect-data agents --collect-submodules agents \
+  --collect-all yaml \
+  --exclude-module PyQt5 --exclude-module PyQt6 --exclude-module PySide2 --exclude-module PySide6 \
+  --exclude-module matplotlib --exclude-module pandas --exclude-module pyarrow --exclude-module scipy \
+  --exclude-module IPython --exclude-module jedi --exclude-module gi --exclude-module tkinter \
+  --exclude-module torch --exclude-module tensorflow --exclude-module sympy \
+  --exclude-module sklearn --exclude-module skimage --exclude-module pytest \
   --copy-metadata litearm-station \
   --copy-metadata litearm-driver-litearm \
   --copy-metadata litearm-python \
   --copy-metadata litegrip-python \
+  --copy-metadata dreamlabs-client \
   --copy-metadata sse-starlette \
   --copy-metadata openai \
   --copy-metadata openai-agents \

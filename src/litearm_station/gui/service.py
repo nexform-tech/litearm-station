@@ -1043,6 +1043,31 @@ class StationService:
                         "message": self._arm_error or "controller not ready",
                     }
                 return self._cmd_start(controller, selection=selection)
+            if action == "home" and self._controller is None:
+                # Home is a local safe motion: open the arm driver/controller on demand
+                # without requiring a VLA policy model (start still needs the policy).
+                guard = self._start_guard_message()
+                if guard is not None:
+                    self._log("warn", guard)
+                    return {
+                        "ok": False,
+                        "action": action,
+                        "state": self.state_value,
+                        "message": guard,
+                    }
+                try:
+                    self._open_driver_and_controller()
+                except Exception as exc:  # noqa: BLE001 - arm offline must not stop station
+                    message = str(exc) or self._arm_error or "arm not connected"
+                    if "arm not ready" not in message and "机械臂" not in message:
+                        message = f"机械臂未连接/未使能 (arm not ready): {message}"
+                    self._log("error", message)
+                    return {
+                        "ok": False,
+                        "action": action,
+                        "state": self.state_value,
+                        "message": message,
+                    }
             controller = self._controller
             if controller is None:
                 message = (
@@ -1296,7 +1321,15 @@ class StationService:
                 self._log("info", "policy opened")
             except Exception as exc:  # noqa: BLE001
                 self._log("error", f"policy open failed: {exc}")
-                return {"ok": False, "action": "start", "state": self.state_value, "message": f"policy open failed: {exc}"}
+                return {
+                    "ok": False,
+                    "action": "start",
+                    "state": self.state_value,
+                    "message": (
+                        f"policy open failed: {exc}（机械臂驱动已连接/使能，未配置 VLA 策略模型；"
+                        "可直接使用回零/急停/停止）"
+                    ),
+                }
         try:
             self._reset_episode(controller)
             controller.start()
