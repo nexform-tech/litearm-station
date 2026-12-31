@@ -11,7 +11,7 @@ requires-python = ">=3.10"
 dependencies = ["numpy>=1.24", "PyYAML>=6"]
 
 [project.optional-dependencies]
-gui = ["fastapi>=0.110", "uvicorn[standard]>=0.29"]
+gui = ["fastapi>=0.110", "uvicorn[standard]>=0.29", "sse-starlette>=2"]
 ui = ["pywebview>=5"]
 # Linux 备选窗口后端：自带 Qt WebEngine，不需要 apt 安装 GTK/WebKitGTK
 ui-qt = [
@@ -27,6 +27,8 @@ live = [
   "opencv-python-headless>=4.10",
   "dreamlabs-client>=1.1.12,<2",
 ]
+# Assistant chat module: SSE transport plus the OpenAI-compatible model SDKs.
+assistant = ["sse-starlette>=2", "openai>=2", "openai-agents>=0.30,<1"]
 
 [project.scripts]
 litearm = "litearm_station.cli:main"

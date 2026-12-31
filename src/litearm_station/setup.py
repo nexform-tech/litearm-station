@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import socket
 from dataclasses import replace
 from pathlib import Path
@@ -225,6 +226,15 @@ def run_setup(
             stdout("[setup] updated existing binding; device id and first binding time are unchanged")
         else:
             stdout("[setup] created binding; later re-binds keep the device id and first binding time")
+        # First bind returns the device credential once; persist it so runtime calls (inference,
+        # Live View, assistant chat) use the device-scoped token instead of the binding key.
+        device_token = device.get("device_token")
+        if isinstance(device_token, str) and device_token.strip():
+            creds.api_key = device_token.strip()
+            os.environ["LITEARM_API_KEY"] = creds.api_key
+            if save and creds_path is not None:
+                save_credentials(creds, creds_path)
+            stdout("[setup] saved device credential for runtime (keeps binding scopes updated on rotate)")
     elif save and creds.api_key:
         save_credentials(creds, creds_path)
-    return {"config": cfg, "device": registered, "dry_run": dry_run_result}
+    return {"config": cfg, "device": registered, "dry_run": dry_run_result, "credentials": creds}

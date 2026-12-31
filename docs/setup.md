@@ -19,6 +19,17 @@ python3 -m pip install -e ".[test,gui]"
 make sdk PY=python3
 ```
 
+The GUI chat module uses the platform gateway by default and needs the optional assistant SDKs
+(`openai`, `openai-agents`, `sse-starlette`). Release bundles already include them offline; for a
+source checkout install them with:
+
+```bash
+python3 -m pip install -e ".[assistant]"
+```
+
+After `litearm auth login` and `litearm setup` the assistant derives `{gateway_url}/v1/assistant`
+from the existing credentials and uses the device token; no vendor API key is stored on the station.
+
 Install hardware driver packages on demand:
 
 ```bash

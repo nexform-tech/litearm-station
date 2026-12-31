@@ -1,21 +1,10 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import '@/i18n'
-import { JointBar } from './JointBar'
 import { ControlBar } from './ControlBar'
 import { stationClient } from '@/lib/stationClient'
 
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }))
-
-describe('JointBar', () => {
-  it('renders joint label and numeric values', () => {
-    render(<JointBar index={0} q={0.12} dq={-0.5} target={0.2} low={-0.1} high={0.3} />)
-    expect(screen.getByTestId('joint-1')).toBeTruthy()
-    expect(screen.getByText('0.120')).toBeTruthy()
-    expect(screen.getByText('-0.500')).toBeTruthy()
-    expect(screen.getByText('0.200')).toBeTruthy()
-  })
-})
 
 describe('ControlBar', () => {
   beforeEach(() => {

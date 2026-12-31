@@ -33,6 +33,7 @@ CREDENTIAL_KEYS = (
     "LITEARM_GATEWAY_URL",
     "LITEARM_DATA_URL",
     "LITEARM_API_KEY",
+    "LITEARM_ASSISTANT_API_KEY",
 )
 
 VALID_SAFE_STOP = ("home", "hold", "off")
@@ -82,6 +83,8 @@ class Credentials:
     api_url: str = ""
     gateway_url: str = ""
     data_url: str = ""
+    # Optional key for the GUI assistant's OpenAI-compatible model endpoint.
+    assistant_api_key: str = ""
 
     @property
     def configured(self) -> bool:
@@ -114,6 +117,7 @@ class Credentials:
             "LITEARM_GATEWAY_URL": self.gateway_url,
             "LITEARM_DATA_URL": self.data_url,
             "LITEARM_API_KEY": self.api_key,
+            "LITEARM_ASSISTANT_API_KEY": self.assistant_api_key,
         }
 
 
@@ -135,6 +139,7 @@ def parse_credentials(text: str) -> Credentials:
         api_url=values.get("LITEARM_API_URL", ""),
         gateway_url=values.get("LITEARM_GATEWAY_URL", ""),
         data_url=values.get("LITEARM_DATA_URL", ""),
+        assistant_api_key=values.get("LITEARM_ASSISTANT_API_KEY", ""),
     )
 
 
@@ -293,6 +298,28 @@ class LiveConfig:
 
 
 @dataclass
+class AssistantConfig:
+    # GUI chat module. Enabled by default: production derives the platform gateway URL and
+    # uses the device token, so a station only needs `litearm auth login` + device binding.
+    enabled: bool = True
+    # Optional explicit OpenAI-compatible endpoint override (platform gateway or direct vendor).
+    base_url: str = ""
+    # Platform model alias; the platform maps it to the vendor model.
+    model: str = "assistant-default"
+    # Path appended to the existing gateway_url when base_url is empty.
+    gateway_path: str = "/v1/assistant"
+    # auto | platform | assistant
+    credential: str = "auto"
+    # Direct vendor access with LITEARM_ASSISTANT_API_KEY is development-only and off by default.
+    allow_direct: bool = False
+    max_steps: int = 8
+    timeout_s: float = 60.0
+    temperature: float = 0.2
+    max_history_messages: int = 40
+    max_history_chars: int = 12000
+
+
+@dataclass
 class DriverConfig:
     backend: str = "litearm"
     # Legacy selection: real | fake (plugin-specific modes live in driver.config).
@@ -326,6 +353,7 @@ class StationConfig:
     policy: PolicyConfig = field(default_factory=PolicyConfig)
     live: LiveConfig = field(default_factory=LiveConfig)
     driver: DriverConfig = field(default_factory=DriverConfig)
+    assistant: AssistantConfig = field(default_factory=AssistantConfig)
 
     def primary_arm(self) -> tuple[str, ArmConfig]:
         if not self.arms:
@@ -359,7 +387,7 @@ def config_from_dict(data: Any) -> StationConfig:
         raise ConfigError(f"station.yaml: unsupported version {version!r} (expected 1)")
     allowed = {
         "version", "platform", "robot", "station", "arms",
-        "cameras", "policy", "live", "driver",
+        "cameras", "policy", "live", "driver", "assistant",
     }
     unknown = sorted(set(data.keys()) - allowed)
     if unknown:
@@ -391,6 +419,7 @@ def config_from_dict(data: Any) -> StationConfig:
         policy=_dataclass_from_mapping(PolicyConfig, data.get("policy"), "policy"),
         live=_dataclass_from_mapping(LiveConfig, data.get("live"), "live"),
         driver=_dataclass_from_mapping(DriverConfig, data.get("driver"), "driver"),
+        assistant=_dataclass_from_mapping(AssistantConfig, data.get("assistant"), "assistant"),
     )
     validate_station_config(cfg)
     return cfg
@@ -480,6 +509,42 @@ def validate_station_config(cfg: StationConfig) -> None:
     for name, cam in cfg.cameras.items():
         validate_camera_config(cam, f"cameras.{name}")
     validate_live_config(cfg)
+    validate_assistant_config(cfg)
+
+
+def validate_assistant_config(cfg: StationConfig) -> None:
+    ac = cfg.assistant
+    if not isinstance(ac, AssistantConfig):
+        raise ConfigError("assistant must be a mapping")
+    if not isinstance(ac.enabled, bool):
+        raise ConfigError("assistant.enabled must be a boolean")
+    for name in ("base_url", "model", "gateway_path", "credential"):
+        value = getattr(ac, name)
+        if not isinstance(value, str):
+            raise ConfigError(f"assistant.{name} must be a string")
+    if not isinstance(ac.allow_direct, bool):
+        raise ConfigError("assistant.allow_direct must be a boolean")
+    if ac.credential.strip().lower() not in ("auto", "platform", "assistant"):
+        raise ConfigError("assistant.credential must be auto, platform or assistant")
+    if ac.allow_direct is False and ac.credential.strip().lower() == "assistant":
+        raise ConfigError("assistant.credential='assistant' requires assistant.allow_direct: true")
+    if ac.gateway_path.strip() and not ac.gateway_path.strip().startswith("/"):
+        raise ConfigError("assistant.gateway_path must start with '/'")
+    if ac.enabled:
+        if not ac.model.strip():
+            raise ConfigError("assistant.model is required when assistant.enabled is true")
+        if ac.base_url.strip() and not ac.base_url.strip().startswith(("http://", "https://")):
+            raise ConfigError("assistant.base_url must be an http(s) URL when set")
+    if not isinstance(ac.max_steps, int) or isinstance(ac.max_steps, bool) or ac.max_steps < 1:
+        raise ConfigError("assistant.max_steps must be an integer >= 1")
+    if not isinstance(ac.timeout_s, (int, float)) or isinstance(ac.timeout_s, bool) or ac.timeout_s <= 0:
+        raise ConfigError("assistant.timeout_s must be > 0")
+    if not isinstance(ac.temperature, (int, float)) or isinstance(ac.temperature, bool) or not 0 <= ac.temperature <= 2:
+        raise ConfigError("assistant.temperature must be in [0, 2]")
+    if not isinstance(ac.max_history_messages, int) or isinstance(ac.max_history_messages, bool) or ac.max_history_messages < 1:
+        raise ConfigError("assistant.max_history_messages must be an integer >= 1")
+    if not isinstance(ac.max_history_chars, int) or isinstance(ac.max_history_chars, bool) or ac.max_history_chars < 1:
+        raise ConfigError("assistant.max_history_chars must be an integer >= 1")
 
 
 def postprocess_in_station_enabled() -> bool:
@@ -641,6 +706,7 @@ def config_to_dict(cfg: StationConfig) -> dict[str, Any]:
         "policy": _dump_dataclass(cfg.policy),
         "live": _dump_dataclass(cfg.live),
         "driver": _dump_dataclass(cfg.driver),
+        "assistant": _dump_dataclass(cfg.assistant),
     }
 
 

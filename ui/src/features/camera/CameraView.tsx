@@ -1,14 +1,13 @@
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Camera } from 'lucide-react'
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { cn } from '@/lib/utils'
 
 interface Props {
   cameras: string[]
 }
 
-export function CameraCard({ cameras }: Props) {
+export function CameraView({ cameras }: Props) {
   const { t } = useTranslation()
   const [selected, setSelected] = useState<string>(cameras[0] ?? '')
   const [error, setError] = useState(false)
@@ -21,15 +20,20 @@ export function CameraCard({ cameras }: Props) {
     setError(false)
   }, [selected])
 
+  const showStream = Boolean(selected) && !error
+
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle className="flex items-center gap-1.5">
+    <div
+      className="flex h-[26rem] min-w-0 flex-col overflow-hidden rounded-lg border border-border bg-background"
+      data-testid="camera-view"
+    >
+      <div className="flex flex-none items-center justify-between gap-2 border-b border-border px-3 py-2">
+        <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
           <Camera className="size-4" />
-          {t('control.camera')}
-        </CardTitle>
+          {t('assistant.camera')}
+        </div>
         {cameras.length > 1 && (
-          <div className="flex gap-1">
+          <div className="flex flex-wrap justify-end gap-1">
             {cameras.map((name) => (
               <button
                 key={name}
@@ -47,26 +51,27 @@ export function CameraCard({ cameras }: Props) {
             ))}
           </div>
         )}
-      </CardHeader>
-      <CardContent>
+      </div>
+      <div
+        className={cn(
+          'flex min-h-0 flex-1 items-center justify-center overflow-hidden',
+          showStream ? 'bg-black' : 'bg-muted',
+        )}
+      >
         {!selected ? (
-          <div className="flex h-36 items-center justify-center rounded-lg bg-muted text-xs text-muted-foreground">
-            {t('control.cameraEmpty')}
-          </div>
+          <div className="px-4 text-center text-xs text-muted-foreground">{t('assistant.cameraEmpty')}</div>
         ) : error ? (
-          <div className="flex h-36 items-center justify-center rounded-lg bg-muted text-xs text-[var(--danger)]">
-            {t('control.cameraError')}
-          </div>
+          <div className="px-4 text-center text-xs text-[var(--danger)]">{t('assistant.cameraError')}</div>
         ) : (
           <img
             key={selected}
             src={`/api/camera/${encodeURIComponent(selected)}/mjpeg`}
-            alt={`${t('control.camera')} ${selected}`}
-            className="max-h-64 w-full rounded-lg bg-black object-contain"
+            alt={`${t('assistant.camera')} ${selected}`}
+            className="h-full w-full object-contain"
             onError={() => setError(true)}
           />
         )}
-      </CardContent>
-    </Card>
+      </div>
+    </div>
   )
 }

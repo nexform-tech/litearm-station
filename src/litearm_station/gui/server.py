@@ -22,10 +22,20 @@ from fastapi import Body, FastAPI, HTTPException, Request, WebSocket, WebSocketD
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from sse_starlette.sse import EventSourceResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .. import __version__
+from ..assistant.service import (
+    AssistantError,
+    AssistantService,
+    AssistantUnavailable,
+    ConversationBusy,
+    ConversationNotFound,
+    InvalidRequest,
+    create_assistant_service,
+)
 from ..config import VALID_POLICY_BACKENDS, VALID_SAFE_STOP, ConfigError
 from ..platform_client import PlatformApiError, PlatformUnavailable
 from ..station.errors import RunnerError
@@ -213,6 +223,17 @@ class RegisterBody(BaseModel):
     register_device: bool = True
 
 
+class AssistantChatBody(BaseModel):
+    conversation_id: str
+    message: str
+
+
+class AssistantConfirmBody(BaseModel):
+    conversation_id: str
+    call_id: str
+    approved: bool = False
+
+
 class ExportBody(BaseModel):
     format: str = "jsonl"
     source: str | None = None
@@ -237,6 +258,18 @@ class _SpaStaticFiles(StaticFiles):
             raise
 
 
+def _raise_assistant_http(exc: AssistantError) -> None:
+    if isinstance(exc, ConversationNotFound):
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if isinstance(exc, ConversationBusy):
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if isinstance(exc, InvalidRequest):
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if isinstance(exc, AssistantUnavailable):
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
 def create_app(
     service: StationService,
     *,
@@ -245,11 +278,60 @@ def create_app(
     allow_origins: Iterable[str] = (),
     state_hz: float = DEFAULT_STATE_HZ,
     camera_fps: float = DEFAULT_CAMERA_FPS,
+    assistant: AssistantService | None = None,
 ) -> FastAPI:
     resolved_ui = resolve_ui_dir(ui_dir)
     extra_origins = tuple(allow_origins)
+    explicit_assistant = assistant
+    assistant_service = assistant if assistant is not None else create_assistant_service(service)
     app = FastAPI(title="litearm-station-daemon", version=version, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.service = service
+    app.state.assistant = assistant_service
+
+    def _assistant_signature() -> tuple[Any, ...]:
+        cfg = getattr(service, "cfg", None)
+        creds = getattr(service, "creds", None)
+        acfg = getattr(cfg, "assistant", None) if cfg is not None else None
+        return (
+            getattr(acfg, "enabled", None),
+            getattr(acfg, "base_url", None),
+            getattr(acfg, "model", None),
+            getattr(acfg, "gateway_path", None),
+            getattr(acfg, "credential", None),
+            getattr(acfg, "allow_direct", None),
+            getattr(creds, "api_key", None),
+            getattr(creds, "assistant_api_key", None),
+            getattr(creds, "api_url", None),
+            getattr(creds, "gateway_url", None),
+            getattr(creds, "resolved_gateway_url", lambda *_: "")(cfg) if creds is not None else "",
+            os.environ.get("LITEARM_API_KEY", ""),
+            os.environ.get("LITEARM_ASSISTANT_URL", ""),
+            os.environ.get("LITEARM_ASSISTANT_API_KEY", ""),
+        )
+
+    assistant_state: dict[str, Any] = {
+        "service": assistant_service,
+        "signature": None if explicit_assistant is not None else _assistant_signature(),
+    }
+
+    def current_assistant() -> AssistantService:
+        """Rebuild the assistant when credentials/config changed (login, bind, setup)."""
+        if explicit_assistant is not None:
+            return explicit_assistant
+        signature = _assistant_signature()
+        if signature != assistant_state["signature"]:
+            old = assistant_state["service"]
+            new = create_assistant_service(service)
+            assistant_state["service"] = new
+            assistant_state["signature"] = signature
+            app.state.assistant = new
+            import asyncio as _asyncio
+
+            try:
+                _asyncio.get_running_loop().create_task(old.aclose())
+            except RuntimeError:
+                pass
+        return assistant_state["service"]
     app.state.ui_dir = resolved_ui
 
     @app.middleware("http")
@@ -392,6 +474,49 @@ def create_app(
         except Exception as exc:  # noqa: BLE001
             service.note_error(str(exc))
             return {"ok": False, "state": service.state_value, "message": str(exc)}
+
+    @app.get("/api/assistant/meta")
+    def assistant_meta() -> dict[str, Any]:
+        return _jsonable(current_assistant().meta())
+
+    @app.post("/api/assistant/new")
+    def assistant_new() -> dict[str, Any]:
+        try:
+            return _jsonable(current_assistant().new_conversation())
+        except AssistantError as exc:
+            _raise_assistant_http(exc)
+            raise
+
+    @app.get("/api/assistant/sessions/{conversation_id}")
+    async def assistant_session(conversation_id: str) -> dict[str, Any]:
+        try:
+            return _jsonable(await current_assistant().get_session(conversation_id))
+        except AssistantError as exc:
+            _raise_assistant_http(exc)
+            raise
+
+    @app.post("/api/assistant/confirm")
+    async def assistant_confirm(body: AssistantConfirmBody) -> dict[str, Any]:
+        try:
+            return _jsonable(current_assistant().confirm(body.conversation_id, body.call_id, body.approved))
+        except AssistantError as exc:
+            _raise_assistant_http(exc)
+            raise
+
+    @app.post("/api/assistant/chat")
+    async def assistant_chat(body: AssistantChatBody):
+        svc = current_assistant()
+        try:
+            turn = await svc.begin_turn(body.conversation_id, body.message)
+        except AssistantError as exc:
+            _raise_assistant_http(exc)
+            raise
+
+        async def event_stream():
+            async for event in svc.stream_turn(turn):
+                yield {"event": str(event["event"]), "data": _dumps(event["data"])}
+
+        return EventSourceResponse(event_stream(), ping=15)
 
     @app.get("/api/camera/{name}/mjpeg")
     async def camera_mjpeg(name: str, request: Request):

@@ -19,7 +19,8 @@ GUI daemon、设备注册、心跳与租约管理，并通过官方 `dreamlabs-c
 | `packages/litearm-driver-so101` | SO-101 驱动 | 核心 |
 | `packages/litearm-driver-litearm-mujoco` | 仅本地保留的 MuJoCo 仿真驱动、相机与资产（不提交） | 核心、真机驱动、MuJoCo |
 | `sdk/litearm-python`、`sdk/litegrip-python` | 通过 `make sdk` 安装的钉住版本 SDK submodule | git submodule |
-| `ui` | 打包进 `ui_dist.zip` 的 React 前端 | Node.js、pnpm |
+| `src/litearm_station/assistant` | 对话模块后端：SSE 流式输出、SQLiteSession 会话存储（`~/.litearm/assistant/`）、OpenAI 兼容聊天 Provider 与基于 Agents SDK 的工具调用 harness（get_status/estop/stop 直接执行；start/home/reset 需确认） | 核心、`sse-starlette`（GUI extra）、`openai` + `openai-agents`（assistant extra） |
+| `ui` | 打包进 `ui_dist.zip` 的 React 前端（主控台页：对话模块位于主控台上方，相机画面在对话模块内） | Node.js、pnpm |
 
 ## 数据流
 
@@ -28,6 +29,9 @@ GUI daemon、设备注册、心跳与租约管理，并通过官方 `dreamlabs-c
 3. 执行器观测、本地 state part 与已注册相机的画面被发送到策略端点；返回的关节目标经
    安全控制器校验后写入驱动。
 4. 相机画面与状态可选地通过 Live View 推流。
+5. GUI 对话模块访问回环 daemon 的 `/api/assistant/*`：每轮对话以 SSE 事件（`delta`、
+   `tool_call`、`tool_result`、`confirm_required`、`done`、`error`）流式返回，Provider 可替换；
+   阶段一使用占位 EchoProvider。
 
 ## 边界
 

@@ -41,6 +41,33 @@ litearm robot up --autostart --duration-s 30
 - 客户端注册不发送随机 `Idempotency-Key`，依赖平台按租户 + serial 的幂等 upsert；避免更换 Key 后命中旧请求缓存而跳过密钥更新。
 - GUI 列表中的“设为当前控制设备”（`/api/devices/bind`）只写本地 `station.yaml` 并重启服务，不会在平台创建或修改绑定。
 
+## 对话模块（平台网关，默认开启）
+
+对话模块默认启用并走平台网关：Station 不保存厂商 API Key，只使用平台设备凭据。
+平台管理端在 `.env` 配置模型别名（如 `ASSISTANT_MODELS={"assistant-default":{"provider":"deepseek","model":"deepseek-chat"}}`），
+并在「运营后台 → 推理接入」登记类型为 `openai` 的 Provider（`base_url` + 平台凭据填厂商 Key）。
+
+Station 侧只需：
+
+```bash
+litearm auth login --api-key <平台 API Key> --api-url https://platform.example.com
+litearm setup --serial <稳定序列号> --name ...   # 绑定并自动保存 device token
+```
+
+`~/.litearm/station.yaml` 默认已包含 `assistant.enabled: true`、`model: assistant-default`、
+`gateway_path: /v1/assistant`，省略 `base_url` 时会从 `gateway_url`(缺省回退 `api_url`) 派生
+`{gateway}/v1/assistant`，并用 `LITEARM_API_KEY` 设备 token 鉴权。若缺少配置则显示“未配置”，
+不影响主控台/控制/设备绑定。
+
+发布包（单文件二进制和离线 aarch64 包）已内置 `[assistant]` 依赖（`openai`、`openai-agents`、
+`sse-starlette`），无需用户联网安装。
+
+本地直连厂商调试（仅开发）：在 `station.yaml` 显式设置 `assistant.base_url` 与
+`assistant.allow_direct: true`，并把厂商 Key 写入 `~/.litearm/credentials` 的
+`LITEARM_ASSISTANT_API_KEY`；默认 `allow_direct: false` 不会读取该 Key。工具：`get_status` /
+`estop` / `stop` 直接执行；`start` / `home` / `reset` 需前端确认；dry-run 下运动类工具不执行。
+会话保存于 `~/.litearm/assistant/sessions.db`。
+
 ## 文档
 
 - [文档索引](docs/index.zh-CN.md)

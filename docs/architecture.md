@@ -21,7 +21,8 @@ plugins.
 | `packages/litearm-driver-so101` | SO-101 driver | core |
 | `packages/litearm-driver-litearm-mujoco` | Optional local-only MuJoCo simulation driver, camera, and assets (not committed) | core, real driver, MuJoCo |
 | `sdk/litearm-python`, `sdk/litegrip-python` | Pinned SDK git submodules installed with `make sdk` | git submodules |
-| `ui` | React frontend bundled into `ui_dist.zip` | Node.js, pnpm |
+| `src/litearm_station/assistant` | Chat dialog backend: SSE streaming, SQLiteSession history under `~/.litearm/assistant/`, OpenAI-compatible chat provider and Agents SDK tool-calling harness (get_status/estop/stop safe; start/home/reset confirm-gated) | core, `sse-starlette` (GUI extra), `openai` + `openai-agents` (assistant extra) |
+| `ui` | React frontend bundled into `ui_dist.zip` (control page: assistant module above the main console; camera view inside the assistant module) | Node.js, pnpm |
 
 ## Data flow
 
@@ -32,6 +33,9 @@ plugins.
    to the policy endpoint; returned joint targets are validated and written to the
    driver through the safety controller.
 4. Camera frames and state are optionally streamed through Live View.
+5. The GUI assistant module talks to `/api/assistant/*` on the loopback daemon: chat
+   turns stream SSE events (`delta`, `tool_call`, `tool_result`, `confirm_required`,
+   `done`, `error`) from a pluggable provider; phase 1 uses a placeholder echo provider.
 
 ## Boundaries
 

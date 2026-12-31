@@ -136,7 +136,27 @@ litearm gui --fake-driver --no-open --http-port 8765
 ```
 
 - `live.enabled: true` 时经 `dream.LiveViewClient` 连到推理中继 `/live/robot`，推送相机画面与状态；
-- 页面：`/control`、`/devices`、`/settings`、`/logs`；仅绑定 loopback，`/ws` 校验 loopback Host/同源 Origin；
+- 页面：`/control`（顶部对话模块 + 主控台）、`/devices`、`/settings`；仅绑定 loopback，`/ws` 校验 loopback Host/同源 Origin；
+- 对话模块：daemon 提供 `/api/assistant/{meta,new,chat,confirm}` 与 `/api/assistant/sessions/{id}`（SSE 流式，会话存 `~/.litearm/assistant/sessions.db`，Agents SDK `SQLiteSession`）；
+- 模型：OpenAI 兼容 `/chat/completions` 端点，经 `openai-agents`（`Agent` / `Runner.run_streamed` / `function_tool`）执行工具调用；工具仅限 `get_status` / `estop` / `stop`（直接执行）与 `start` / `home` / `reset`（前端确认后经 `StationService.command` 执行，dry-run 下不运动）；
+- 启用方式：对话默认开启并经平台网关调用（`{gateway_url}/v1/assistant/chat/completions`，设备 token 鉴权，
+  厂商 Key 只存在平台）；发布包已内置 assistant 依赖。源码环境安装：`python3 -m pip install -e ".[assistant]"`。
+  默认 `~/.litearm/station.yaml` 的 `assistant` 配置：
+
+```yaml
+assistant:
+  enabled: true
+  model: assistant-default   # 平台模型别名
+  gateway_path: /v1/assistant
+  # base_url: ""             # 可选显式覆盖；留空时由 gateway_url + gateway_path 派生
+  # credential: auto         # auto | platform | assistant
+  # allow_direct: false      # 仅本地开发直连时设为 true，才读取 LITEARM_ASSISTANT_API_KEY
+  max_steps: 8
+  timeout_s: 60
+  temperature: 0.2
+```
+
+  本地直连厂商调试需同时设置 `assistant.allow_direct: true` 并在 `~/.litearm/credentials` 写入 `LITEARM_ASSISTANT_API_KEY=sk-...`；缺凭据/依赖时对话模块显示“未配置”，其余功能不受影响；
 - 参数：`--config`、`--credentials`、`--http-port`、`--no-open`、`--fake-driver`、`--dry-run`、
   `--local`、`--ui-dir`、`--state-hz`、`--camera-fps`。
 

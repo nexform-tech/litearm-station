@@ -5,6 +5,7 @@ import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import { stationClient } from '@/lib/stationClient'
+import { abortActiveAssistantChat } from '@/features/assistant/useAssistantChat'
 
 interface Props {
   dryRun: boolean
@@ -16,6 +17,7 @@ export function ControlBar({ dryRun, connected }: Props) {
   const [confirm, setConfirm] = useState<'home' | 'reset' | null>(null)
 
   const send = async (action: string) => {
+    if (action === 'estop') abortActiveAssistantChat()
     try {
       const res = await stationClient.control(action)
       if (res.ok) toast.success(`${t('control.commandSent')}: ${action}`)

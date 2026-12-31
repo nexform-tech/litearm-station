@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Build the self-contained Linux x86_64 single-file `litearm` executable.
+#
+# Includes the GUI, Live View and Assistant extras (openai / openai-agents /
+# sse-starlette) plus the LiteArm driver and SDK, so a customer only needs to extract
+# the archive, fill in the platform API key and bind the device.
+#
+# Usage: scripts/build_singlefile_binary.sh [output-dir]
+# Requires: Python 3.10+, Node/pnpm (only if ui/dist changed), network for pip/PyPI.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+OUT="${1:-$ROOT/release/litearm-station-0.1.0-linux-x86_64-binary}"
+PY="${PYTHON:-python3}"
+
+# 1) Install the package with every optional extra needed by the machine image.
+"$PY" -m pip install -e "$ROOT[gui,assistant,live]" \
+  -e "$ROOT/packages/litearm-driver-litearm[real]" \
+  "$ROOT/sdk/litearm-python" "$ROOT/sdk/litegrip-python"
+
+# 2) Build the single-file executable.
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+"$PY" -m PyInstaller --noconfirm --clean --onefile --name litearm \
+  --distpath "$WORK/dist" --workpath "$WORK/build" --specpath "$WORK" \
+  --collect-all litearm_station \
+  --collect-all litearm_driver_litearm \
+  --collect-all litearm \
+  --collect-all litegrip \
+  --collect-all dreamlabs_client \
+  --collect-all fastapi --collect-all starlette --collect-all anyio \
+  --collect-all uvicorn --collect-all sse_starlette \
+  --collect-all pydantic --collect-all pydantic_core \
+  --collect-all openai --collect-all agents \
+  --collect-all av --collect-all cv2 --collect-all websockets --collect-all yaml \
+  --copy-metadata litearm-station \
+  --copy-metadata litearm-driver-litearm \
+  --copy-metadata litearm-python \
+  --copy-metadata litegrip-python \
+  --copy-metadata sse-starlette \
+  --copy-metadata openai \
+  --copy-metadata openai-agents \
+  "$ROOT/scripts/pyinstaller_entry.py"
+
+mkdir -p "$OUT"
+cp "$WORK/dist/litearm" "$OUT/litearm"
+chmod +x "$OUT/litearm"
+cp "$ROOT/release/litearm-station-0.1.0-linux-x86_64-binary/litearm-gui.sh" "$OUT/litearm-gui.sh" 2>/dev/null || true
+cp "$ROOT/LICENSE" "$OUT/LICENSE" 2>/dev/null || true
+ls -lh "$OUT/litearm"

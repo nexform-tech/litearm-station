@@ -1,5 +1,5 @@
 import { NavLink } from 'react-router-dom'
-import { CircleDot, Cpu, Languages, Moon, ScrollText, Settings, Sun } from 'lucide-react'
+import { CircleDot, Cpu, Languages, Moon, Settings, Sun } from 'lucide-react'
 import type { ComponentType } from 'react'
 import { useTranslation } from 'react-i18next'
 import { cn } from '@/lib/utils'
@@ -9,7 +9,6 @@ const ITEMS: { to: string; key: string; icon: ComponentType<{ size?: number | st
   { to: '/control', key: 'control', icon: CircleDot },
   { to: '/devices', key: 'devices', icon: Cpu },
   { to: '/settings', key: 'settings', icon: Settings },
-  { to: '/logs', key: 'logs', icon: ScrollText },
 ]
 
 const railItemClass =

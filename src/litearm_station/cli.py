@@ -228,6 +228,7 @@ def _cmd_auth(args) -> int:
         api_url=api_url,
         gateway_url=gateway_url,
         data_url=data_url,
+        assistant_api_key=creds.assistant_api_key,
     )
     resolved_api = new_creds.resolved_api_url()
     if not args.no_verify:
@@ -281,6 +282,7 @@ def _cmd_setup(args) -> int:
             api_url=(args.api_url or creds.api_url).strip(),
             gateway_url=(args.gateway_url or creds.gateway_url).strip(),
             data_url=(args.data_url or creds.data_url).strip(),
+            assistant_api_key=creds.assistant_api_key,
         )
     if not args.skip_auth and creds.api_key:
         client = PlatformClient(creds.resolved_api_url(cfg), creds.api_key, timeout=args.timeout)

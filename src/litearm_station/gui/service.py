@@ -1668,6 +1668,7 @@ class StationService:
             api_url=(api_url or self.creds.api_url).strip(),
             gateway_url=(gateway_url or self.creds.gateway_url).strip(),
             data_url=(data_url or self.creds.data_url).strip(),
+            assistant_api_key=self.creds.assistant_api_key,
         )
         client = PlatformClient(new_creds.resolved_api_url(self.cfg), new_creds.api_key)
         me = client.me()
@@ -1910,6 +1911,9 @@ class StationService:
                 f"registered_at={bound_device.get('registered_at') or '-'}",
                 category="setup",
             )
+        if result.get("credentials") is not None:
+            self.creds = result["credentials"]
+        apply_credentials_to_env(self.creds, self.cfg)
         old_runtime = self._runtime_signature(self.cfg)
         new_cfg = result["config"]
         self.cfg = new_cfg

@@ -19,6 +19,17 @@ python3 -m pip install -e ".[test,gui]"
 make sdk PY=python3
 ```
 
+GUI 对话模块默认经平台网关调用模型，依赖可选的 assistant SDK（`openai`、`openai-agents`、
+`sse-starlette`）；发布包已离线内置，源码环境需要时执行：
+
+```bash
+python3 -m pip install -e ".[assistant]"
+```
+
+完成 `litearm auth login` 与 `litearm setup` 后，对话模块自动从现有凭据派生 `{gateway_url}/v1/assistant`，
+并使用设备 token 鉴权；Station 不保存厂商 API Key。本地直连厂商调试需显式配置 `assistant.base_url` 与
+`assistant.allow_direct: true` 后使用 `LITEARM_ASSISTANT_API_KEY`。
+
 按需安装硬件驱动包：
 
 ```bash
