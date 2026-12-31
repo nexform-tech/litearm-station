@@ -54,3 +54,13 @@ plugins.
 - SDKs are pinned as git submodules under `sdk/` and installed by `make sdk`.
 - Hardware driver packages share one repository with the core but remain separate
   installable distributions so real hardware deployments do not install MuJoCo.
+
+## Client-side VLA adaptation
+
+The policy layer keeps the DreamLabs wire unchanged and adds optional client adapters: every control tick feeds
+`DreamClient`'s frame `Window` (`obs_window`/`obs_fps`); a single worker thread prefetches chunks using `Pacer`
+(`refill_due`/`mode`/`commanded`) while `StationController.ChunkPlayer` aligns install offsets; `ActionTransform`
+maps action parts/semantics; `EefToJointMap` + `EefStateProvider` provide local FK/IK over the driver's
+`pose_ik_solver()`; `perception.StateProvider` plugins contribute task state parts; `policy.postprocess` merges model
+defaults, `station.yaml` and the per-device calibration file. Network calls stay off the command lock; estop remains
+lock-free and invalidates buffered replies.

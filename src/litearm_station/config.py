@@ -10,13 +10,15 @@ separate homes without code changes:
 
 from __future__ import annotations
 
+import copy
+import json
 import math
 import os
 import warnings
 import tempfile
 from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import yaml
 
@@ -251,8 +253,8 @@ class CameraConfig:
 class PolicyConfig:
     checkpoint: str = DEFAULT_CHECKPOINT
     backend: str = "platform"
-    action_hz: float = 50.0
-    execution_horizon: int = 1
+    action_hz: float = 20.0
+    execution_horizon: int = 30
     timeout_ms: int = 2000
     deadline_ms: float = 20.0
     retries: int = 0
@@ -272,6 +274,20 @@ class PolicyConfig:
     video_max_age_s: float = 0.3
     video_roles: dict[str, str] = field(default_factory=dict)
     require_video_roles: list[str] = field(default_factory=list)
+    # Observation frame window (DreamClient Window): frames kept per role and sampling rate.
+    obs_window: int = 9
+    obs_fps: float = 5.0
+    # Async action-chunk prefetch and pacing (DreamClient Pacer refill_due / mode).
+    async_prefetch: str = "auto"  # auto | on | off
+    sync_above_ms: float = 700.0
+    jpeg_quality: int = 80
+    # Action space: joint (default) or eef (local FK/IK).
+    action_space: str = "joint"
+    prompt_hot_reload: bool = True
+    # EEF conversion config: frame, rotation, absolute, tcp, ik.
+    eef: dict[str, Any] = field(default_factory=dict)
+    # Action semantics transform: part mapping, scale/offset/clip, delta/velocity, gripper.
+    action_transform: dict[str, Any] | None = None
     # Phase 2: robot-side action postprocess moved from model-online (contract v2):
     # window mapping, EMA, slew (max_speed), and per-device level_offset.
     postprocess: dict[str, Any] | None = None
@@ -320,6 +336,14 @@ class AssistantConfig:
 
 
 @dataclass
+class PerceptionConfig:
+    # Enabled perception state plugins (names in STATION_STATE_PROVIDER_REGISTRY).
+    providers: list[str] = field(default_factory=list)
+    # Per-provider options, e.g. observer: {camera: top}.
+    config: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+
+@dataclass
 class DriverConfig:
     backend: str = "litearm"
     # Legacy selection: real | fake (plugin-specific modes live in driver.config).
@@ -354,6 +378,7 @@ class StationConfig:
     live: LiveConfig = field(default_factory=LiveConfig)
     driver: DriverConfig = field(default_factory=DriverConfig)
     assistant: AssistantConfig = field(default_factory=AssistantConfig)
+    perception: PerceptionConfig = field(default_factory=PerceptionConfig)
 
     def primary_arm(self) -> tuple[str, ArmConfig]:
         if not self.arms:
@@ -387,7 +412,7 @@ def config_from_dict(data: Any) -> StationConfig:
         raise ConfigError(f"station.yaml: unsupported version {version!r} (expected 1)")
     allowed = {
         "version", "platform", "robot", "station", "arms",
-        "cameras", "policy", "live", "driver", "assistant",
+        "cameras", "policy", "live", "driver", "assistant", "perception",
     }
     unknown = sorted(set(data.keys()) - allowed)
     if unknown:
@@ -420,6 +445,7 @@ def config_from_dict(data: Any) -> StationConfig:
         live=_dataclass_from_mapping(LiveConfig, data.get("live"), "live"),
         driver=_dataclass_from_mapping(DriverConfig, data.get("driver"), "driver"),
         assistant=_dataclass_from_mapping(AssistantConfig, data.get("assistant"), "assistant"),
+        perception=_dataclass_from_mapping(PerceptionConfig, data.get("perception"), "perception"),
     )
     validate_station_config(cfg)
     return cfg
@@ -479,7 +505,9 @@ def validate_station_config(cfg: StationConfig) -> None:
     for role in cfg.policy.require_video_roles:
         if not isinstance(role, str) or not role:
             raise ConfigError("policy.require_video_roles must list non-empty role names")
-    _validate_postprocess_config(cfg.policy.postprocess)
+    validate_policy_extended_config(cfg.policy)
+    validate_perception_config(cfg.perception)
+    validate_postprocess_config(cfg.policy.postprocess)
     deprecated_fields = [
         name
         for name in ("observation_schema", "action_schema", "embodiment_config")
@@ -552,7 +580,7 @@ def postprocess_in_station_enabled() -> bool:
     return raw not in ("0", "false", "off", "no")
 
 
-def _validate_postprocess_config(post: Any) -> None:
+def validate_postprocess_config(post: Any) -> None:
     if post is None:
         return
     if not isinstance(post, Mapping):
@@ -608,6 +636,323 @@ def _validate_postprocess_config(post: Any) -> None:
             raise ConfigError("policy.postprocess.level_offset must be a non-empty list of finite numbers")
         if width is not None and len(offset) != width:
             raise ConfigError("policy.postprocess.level_offset length must match window.ready")
+
+
+def validate_policy_extended_config(policy: PolicyConfig) -> None:
+    if isinstance(policy.obs_window, bool) or not isinstance(policy.obs_window, int) or policy.obs_window < 1:
+        raise ConfigError("policy.obs_window must be an integer >= 1")
+    if (
+        isinstance(policy.obs_fps, bool)
+        or not isinstance(policy.obs_fps, (int, float))
+        or not math.isfinite(float(policy.obs_fps))
+        or float(policy.obs_fps) <= 0
+    ):
+        raise ConfigError("policy.obs_fps must be a positive finite number")
+    if policy.async_prefetch not in ("auto", "on", "off"):
+        raise ConfigError("policy.async_prefetch must be one of auto, on, off")
+    if (
+        isinstance(policy.sync_above_ms, bool)
+        or not isinstance(policy.sync_above_ms, (int, float))
+        or not math.isfinite(float(policy.sync_above_ms))
+        or float(policy.sync_above_ms) <= 0
+    ):
+        raise ConfigError("policy.sync_above_ms must be a positive finite number")
+    if isinstance(policy.jpeg_quality, bool) or not isinstance(policy.jpeg_quality, int) or not 1 <= policy.jpeg_quality <= 100:
+        raise ConfigError("policy.jpeg_quality must be an integer in [1, 100]")
+    if policy.action_space not in ("joint", "eef"):
+        raise ConfigError("policy.action_space must be one of joint, eef")
+    if not isinstance(policy.prompt_hot_reload, bool):
+        raise ConfigError("policy.prompt_hot_reload must be a boolean")
+    _validate_eef_config(policy.eef)
+    _validate_action_transform_config(policy.action_transform)
+
+
+def _validate_eef_config(eef: Any) -> None:
+    if eef is None:
+        return
+    if not isinstance(eef, Mapping):
+        raise ConfigError("policy.eef must be a mapping or null")
+    unknown = sorted(set(eef) - {"frame", "rotation", "absolute", "tcp", "ik", "delta_rotation"})
+    if unknown:
+        raise ConfigError(f"policy.eef has unknown key(s): {', '.join(unknown)}")
+    if "frame" in eef and (not isinstance(eef["frame"], str) or not eef["frame"].strip()):
+        raise ConfigError("policy.eef.frame must be a non-empty string")
+    if "rotation" in eef and eef["rotation"] not in ("rot6", "rotvec", "quat", "rpy"):
+        raise ConfigError("policy.eef.rotation must be rot6, rotvec, quat or rpy")
+    if "absolute" in eef and not isinstance(eef["absolute"], bool):
+        raise ConfigError("policy.eef.absolute must be a boolean")
+    if "delta_rotation" in eef and eef["delta_rotation"] not in ("base", "tool"):
+        raise ConfigError("policy.eef.delta_rotation must be base or tool")
+    tcp = eef.get("tcp")
+    if tcp is not None:
+        if not isinstance(tcp, Mapping) or set(tcp) - {"xyz", "rpy"}:
+            raise ConfigError("policy.eef.tcp must be a mapping with xyz and rpy")
+        for key in ("xyz", "rpy"):
+            values = tcp.get(key, [0.0, 0.0, 0.0])
+            if (
+                not isinstance(values, (list, tuple))
+                or len(values) != 3
+                or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in values)
+            ):
+                raise ConfigError(f"policy.eef.tcp.{key} must be 3 finite numbers")
+    ik = eef.get("ik")
+    if ik is not None:
+        if not isinstance(ik, Mapping) or set(ik) - {"max_joint_delta", "on_failure"}:
+            raise ConfigError("policy.eef.ik supports max_joint_delta and on_failure")
+        if "max_joint_delta" in ik and ik["max_joint_delta"] is not None:
+            value = ik["max_joint_delta"]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)) or float(value) <= 0:
+                raise ConfigError("policy.eef.ik.max_joint_delta must be a positive number or null")
+        if "on_failure" in ik and ik["on_failure"] not in ("stop", "hold"):
+            raise ConfigError("policy.eef.ik.on_failure must be stop or hold")
+
+
+def _validate_action_transform_config(cfg: Any) -> None:
+    if cfg is None:
+        return
+    if not isinstance(cfg, Mapping):
+        raise ConfigError("policy.action_transform must be a mapping or null")
+    unknown = sorted(set(cfg) - {"mode", "parts"})
+    if unknown:
+        raise ConfigError(f"policy.action_transform has unknown key(s): {', '.join(unknown)}")
+    mode = cfg.get("mode", "auto")
+    if mode not in ("auto", "passthrough"):
+        raise ConfigError("policy.action_transform.mode must be auto or passthrough")
+    parts = cfg.get("parts")
+    if parts is None:
+        return
+    if not isinstance(parts, Mapping):
+        raise ConfigError("policy.action_transform.parts must be a mapping")
+    allowed = {
+        "kind", "mode", "scale", "offset", "clip", "convention", "binarize",
+        "invert", "actuator", "actuators", "threshold", "actions", "delta",
+    }
+    for name, part in parts.items():
+        if not isinstance(name, str) or not name or not isinstance(part, Mapping):
+            raise ConfigError("policy.action_transform.parts entries must be named mappings")
+        bad = sorted(set(part) - allowed)
+        if bad:
+            raise ConfigError(f"policy.action_transform.parts.{name} has unknown key(s): {', '.join(bad)}")
+        if "mode" in part and part["mode"] not in ("absolute", "delta", "velocity"):
+            raise ConfigError(f"policy.action_transform.parts.{name}.mode must be absolute, delta or velocity")
+        for key in ("scale", "offset"):
+            if key in part:
+                value = part[key]
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+                    raise ConfigError(f"policy.action_transform.parts.{name}.{key} must be a finite number")
+        if "clip" in part and part["clip"] is not None:
+            clip = part["clip"]
+            if (
+                not isinstance(clip, (list, tuple))
+                or len(clip) != 2
+                or not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in clip)
+                or float(clip[0]) > float(clip[1])
+            ):
+                raise ConfigError(f"policy.action_transform.parts.{name}.clip must be [lo, hi] finite numbers")
+        if "convention" in part and part["convention"] not in ("closed0_open1", "normalized", "raw"):
+            raise ConfigError(
+                f"policy.action_transform.parts.{name}.convention must be closed0_open1, normalized or raw"
+            )
+        for key in ("binarize", "invert"):
+            if key in part and not isinstance(part[key], bool):
+                raise ConfigError(f"policy.action_transform.parts.{name}.{key} must be a boolean")
+        if "threshold" in part:
+            value = part["threshold"]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= float(value) <= 1:
+                raise ConfigError(f"policy.action_transform.parts.{name}.threshold must be in [0, 1]")
+
+
+def validate_perception_config(perception: Any) -> None:
+    if not isinstance(perception, PerceptionConfig):
+        raise ConfigError("perception must be a mapping")
+    if not isinstance(perception.providers, (list, tuple)):
+        raise ConfigError("perception.providers must be a list of provider names")
+    for name in perception.providers:
+        if not isinstance(name, str) or not name:
+            raise ConfigError("perception.providers must list non-empty provider names")
+    if not isinstance(perception.config, Mapping):
+        raise ConfigError("perception.config must be a mapping")
+    for name, value in perception.config.items():
+        if not isinstance(name, str) or not isinstance(value, Mapping):
+            raise ConfigError("perception.config must map provider names to option mappings")
+
+
+# -- device calibration files and layered postprocess config ----------------------
+
+
+def calibration_dir() -> Path:
+    return home_dir() / "calibrations"
+
+
+def calibration_path(device_id: str) -> Path:
+    safe = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in (device_id or "local"))
+    return calibration_dir() / f"{safe}.yaml"
+
+
+def calibration_digest(actuators: list[str] | tuple[str, ...], ready: Any, span: Any) -> str:
+    import hashlib
+
+    payload = {
+        "actuators": [str(a) for a in actuators],
+        "ready": [round(float(v), 9) for v in (ready or [])],
+        "span": [round(float(v), 9) for v in (span or [])],
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+
+def load_calibration(device_id: str) -> dict[str, Any] | None:
+    path = calibration_path(device_id)
+    if not path.exists():
+        return None
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return None
+    return data if isinstance(data, Mapping) else None
+
+
+def save_calibration(device_id: str, data: Mapping[str, Any]) -> Path:
+    path = calibration_path(device_id)
+    text = yaml.safe_dump(dict(data), sort_keys=False, allow_unicode=True, default_flow_style=False)
+    _atomic_write(path, text, 0o600)
+    return path
+
+
+def delete_calibration(device_id: str) -> bool:
+    path = calibration_path(device_id)
+    try:
+        path.unlink()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def postprocess_model_defaults(post: Any) -> dict[str, Any] | None:
+    """Validates and returns the platform model's postprocess default block."""
+    if post is None:
+        return None
+    try:
+        validate_postprocess_config(post)
+    except ConfigError:
+        return None
+    return dict(post)
+
+
+def resolve_postprocess(
+    cfg: StationConfig,
+    *,
+    actuators: Sequence[str] | None = None,
+    limits: Sequence[Sequence[float]] | None = None,
+    checkpoint: str | None = None,
+    model_defaults: Mapping[str, Any] | None = None,
+    device_id: str | None = None,
+) -> dict[str, Any]:
+    """Merges model defaults > station.yaml > device calibration (level_offset).
+
+    Returns the effective postprocess block plus per-field sources, warnings and errors.
+    """
+    warnings: list[str] = []
+    errors: list[str] = []
+    station_post = cfg.policy.postprocess if isinstance(cfg.policy.postprocess, Mapping) else {}
+    model_post = dict(model_defaults) if isinstance(model_defaults, Mapping) else {}
+    model_post = postprocess_model_defaults(model_post) or {}
+    station_post = dict(station_post)
+    active = postprocess_in_station_enabled()
+    effective: dict[str, Any] = {}
+    sources: dict[str, str] = {}
+    if active:
+        for key in ("window", "ema_alpha", "max_speed", "level_offset"):
+            if key in model_post:
+                effective[key] = copy.deepcopy(model_post[key])
+                sources[key] = "model_default"
+        for key in ("window", "ema_alpha", "max_speed", "level_offset"):
+            if key in station_post:
+                effective[key] = copy.deepcopy(station_post[key])
+                sources[key] = "station.yaml"
+    cal_device = device_id if device_id is not None else (cfg.robot.id or cfg.robot.serial or "local")
+    calibration = load_calibration(cal_device)
+    calibration_valid = False
+    invalid_reason = ""
+    if calibration is not None and active:
+        cal_bias = str(calibration.get("checkpoint") or "")
+        current_cp = str(checkpoint if checkpoint is not None else cfg.policy.checkpoint or "")
+        cal_actuators = [str(a) for a in (calibration.get("actuators") or [])]
+        window = effective.get("window") if isinstance(effective.get("window"), Mapping) else {}
+        digest = calibration_digest(
+            actuators if actuators is not None else cal_actuators,
+            window.get("ready") or [],
+            window.get("span") or [],
+        ) if window else ""
+        if cal_bias and current_cp and cal_bias != current_cp:
+            invalid_reason = f"calibration checkpoint {cal_bias!r} != {current_cp!r}"
+        elif actuators is not None and cal_actuators and cal_actuators != [str(a) for a in actuators]:
+            invalid_reason = "actuator list changed since calibration"
+        elif calibration.get("ready_span_digest") and digest and calibration.get("ready_span_digest") != digest:
+            invalid_reason = "window ready/span changed since calibration"
+        elif calibration.get("level_offset") is not None:
+            calibration_valid = True
+        else:
+            invalid_reason = "calibration has no level_offset"
+        if calibration_valid:
+            offset = calibration.get("level_offset")
+            effective["level_offset"] = [float(v) for v in offset]
+            sources["level_offset"] = "device_calibration"
+        elif invalid_reason:
+            warnings.append(f"device calibration ignored: {invalid_reason}; recalibrate")
+    elif calibration is not None and not active:
+        warnings.append("POSTPROCESS_IN_STATION is off; device calibration ignored")
+
+    window = effective.get("window")
+    width: int | None = None
+    if isinstance(window, Mapping):
+        ready = list(window.get("ready") or [])
+        span = list(window.get("span") or [])
+        width = len(ready)
+        if actuators is not None and width != len(actuators):
+            errors.append(
+                f"postprocess window width {width} does not match actuator count {len(actuators)}"
+            )
+        if limits is not None and width == len(limits):
+            try:
+                arr_ready = [float(v) for v in ready]
+                arr_span = [float(v) for v in span]
+                for i, (r, s) in enumerate(zip(arr_ready, arr_span)):
+                    lo, hi = float(limits[i][0]), float(limits[i][1])
+                    if r - s < lo - 1e-9 or r + s > hi + 1e-9:
+                        name = actuators[i] if actuators is not None and i < len(actuators) else f"actuator{i}"
+                        warnings.append(
+                            f"postprocess ready±span for {name} [{r - s:.4f}, {r + s:.4f}] exceeds "
+                            f"controller limits [{lo:.4f}, {hi:.4f}]; controller limits still apply"
+                        )
+            except (TypeError, ValueError):
+                pass
+    offset = effective.get("level_offset")
+    if isinstance(offset, (list, tuple)) and offset:
+        off_width = len(offset)
+        expected = width if width is not None else (len(actuators) if actuators is not None else None)
+        if actuators is not None and off_width != len(actuators):
+            errors.append(
+                f"postprocess level_offset length {off_width} does not match actuator count {len(actuators)}"
+            )
+        elif expected is not None and off_width != expected:
+            errors.append(
+                f"postprocess level_offset length {off_width} does not match width {expected}"
+            )
+    return {
+        "enabled": active,
+        "effective": effective,
+        "sources": sources,
+        "model_defaults": model_post or None,
+        "station": station_post or None,
+        "calibration": calibration,
+        "calibration_valid": calibration_valid,
+        "calibration_invalid_reason": invalid_reason,
+        "calibrated_at": (calibration or {}).get("calibrated_at"),
+        "calibration_stddev": (calibration or {}).get("stddev"),
+        "warnings": warnings,
+        "errors": errors,
+        "checkpoint": checkpoint if checkpoint is not None else cfg.policy.checkpoint,
+    }
 
 
 def expected_joint_count(embodiment: str | None, fallback: int = 7) -> int:
@@ -707,6 +1052,7 @@ def config_to_dict(cfg: StationConfig) -> dict[str, Any]:
         "live": _dump_dataclass(cfg.live),
         "driver": _dump_dataclass(cfg.driver),
         "assistant": _dump_dataclass(cfg.assistant),
+        "perception": _dump_dataclass(cfg.perception),
     }
 
 
@@ -819,6 +1165,11 @@ def build_policy_settings(cfg: StationConfig, creds: Credentials):
         timeout_ms=cfg.policy.timeout_ms,
         retries=cfg.policy.retries,
         deadline_ms=cfg.policy.deadline_ms,
+        obs_window=cfg.policy.obs_window,
+        obs_fps=cfg.policy.obs_fps,
+        async_prefetch=cfg.policy.async_prefetch,
+        sync_above_ms=cfg.policy.sync_above_ms,
+        jpeg_quality=cfg.policy.jpeg_quality,
     )
 
 

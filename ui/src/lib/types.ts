@@ -135,3 +135,83 @@ export interface StationConfigResponse {
   }
   paths: { config: string; credentials: string; logs: string }
 }
+
+export interface ModelCameraInfo {
+  role: string
+  configured: boolean
+  camera?: string | null
+}
+
+export interface ModelRecord {
+  id: string
+  owner: string
+  base_model: string
+  embodiment: string | null
+  servable: boolean
+  cameras: ModelCameraInfo[]
+  compatible: boolean
+  reasons: string[]
+  warnings: string[]
+  action_space: string
+  action_hz: number
+  current: boolean
+  parts_withheld?: boolean
+}
+
+export interface ModelsResponse {
+  ok: boolean
+  models: ModelRecord[]
+  current: string
+  error?: { type: string; message: string; code?: string | null; status?: number | null } | null
+}
+
+export interface PostprocessActuator {
+  name: string
+  kind: string
+  limits: number[] | null
+}
+
+export interface PostprocessInfo {
+  ok: boolean
+  checkpoint: string
+  device_id: string
+  effective: {
+    window?: { ready: number[]; span: number[] }
+    ema_alpha?: number
+    max_speed?: number
+    level_offset?: number[]
+  }
+  sources: Record<string, string>
+  model_defaults: Record<string, unknown> | null
+  station: Record<string, unknown> | null
+  calibration: {
+    present: boolean
+    valid: boolean
+    invalid_reason?: string
+    level_offset?: number[] | null
+    calibrated_at?: string | null
+    checkpoint?: string | null
+    stddev?: number[] | null
+    actuators?: string[] | null
+  }
+  calibrated_at?: string | null
+  warnings: string[]
+  errors: string[]
+  actuators: PostprocessActuator[]
+  state: string
+  dry_run: boolean
+}
+
+export interface PostprocessCalibrationResult {
+  ok: boolean
+  level_offset: number[]
+  stddev: number[]
+  duration_s: number
+  samples: number
+  previous: number[]
+  checkpoint: string
+  applied?: boolean
+  dry_preview?: boolean
+  error?: string
+  aborted?: boolean
+}

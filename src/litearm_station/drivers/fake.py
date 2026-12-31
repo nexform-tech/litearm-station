@@ -25,11 +25,21 @@ class FakeArmDriver(ArmDriver):
         embodiment: str = "fake-7dof",
         gripper_range: list[float] | tuple[float, float] | None = None,
         gripper: float | None = None,
+        target_bias: list[float] | tuple[float, ...] | float | None = None,
     ) -> None:
         self.max_joint_speed = float(max_joint_speed)
         self.read_only = bool(read_only)
         self.embodiment = str(embodiment or "fake-7dof")
         self._q = np.zeros(NUM_JOINTS) if q0 is None else np.asarray(q0, dtype=float).reshape(NUM_JOINTS).copy()
+        if target_bias is None:
+            self.target_bias = np.zeros(NUM_JOINTS, dtype=np.float64)
+        elif isinstance(target_bias, (int, float)) and not isinstance(target_bias, bool):
+            self.target_bias = np.full(NUM_JOINTS, float(target_bias), dtype=np.float64)
+        else:
+            arr = np.asarray(target_bias, dtype=np.float64).reshape(-1)
+            if arr.size != NUM_JOINTS:
+                raise ValueError(f"target_bias must have {NUM_JOINTS} values, got {arr.size}")
+            self.target_bias = arr.copy()
         self._dq = np.zeros(NUM_JOINTS)
         self._target = self._q.copy()
         self._t = 0.0
@@ -74,12 +84,12 @@ class FakeArmDriver(ArmDriver):
         self._opened = False
 
     def state(self) -> tuple[float, np.ndarray, np.ndarray]:
-        return self._t, self._q.copy(), self._dq.copy()
+        return self._t, self._q + self.target_bias, self._dq.copy()
 
     def read_actuation(self) -> tuple[float, np.ndarray, np.ndarray]:
         if self._gripper_range is None:
             return self.state()
-        pos = np.concatenate((self._q, [self._gripper]))
+        pos = np.concatenate((self._q + self.target_bias, [self._gripper]))
         vel = np.concatenate((self._dq, [self._gripper_vel]))
         return self._t, pos, vel
 

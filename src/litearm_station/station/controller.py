@@ -127,6 +127,7 @@ class StationController:
                 f"contract action width {self.action_dim} does not match actuator count "
                 f"{self.actuator_count}"
             )
+        self.raw_action_dim = self.action_dim
         self.limits = np.column_stack(
             ([float(a.lower) for a in self.actuation], [float(a.upper) for a in self.actuation])
         )
@@ -180,6 +181,7 @@ class StationController:
                 f"postprocess level_offset width must match action_dim {self.action_dim}"
             )
         self._filtered_target = self.ready.copy()
+        self._slew_state = self.ready.copy()
         # Target held while IDLE: starts at ready/home and follows move_joint targets.
         self.hold_target = self.ready.copy()
         self.chunk_player = ChunkPlayer(
@@ -214,6 +216,7 @@ class StationController:
     def _reset_runtime(self) -> None:
         self.chunk_player.reset()
         self._filtered_target = self.ready.copy()
+        self._slew_state = self.ready.copy()
         self.target = self.ready.copy()
         self.hold_target = self.ready.copy()
         self.last_contract_action[:] = 0.0
@@ -221,6 +224,15 @@ class StationController:
 
     def _adopt_policy_task(self, policy: Any) -> None:
         """Uses the model's ``embodiment_config`` state parts for observation assembly."""
+        space = getattr(policy, "action_space", None)
+        if isinstance(space, str) and space:
+            self.action_space = space
+        raw_width = getattr(policy, "action_width", None)
+        if isinstance(raw_width, int) and raw_width > 0:
+            self.raw_action_dim = int(raw_width)
+        mapper = getattr(policy, "eef_mapper", None)
+        if mapper is not None:
+            self.eef_mapper = mapper
         config = getattr(policy, "embodiment_config", None)
         if not isinstance(config, dict):
             return
@@ -260,6 +272,12 @@ class StationController:
     def emergency_stop(self, reason: str) -> None:
         # Local/remote estop always wins over a model switch in progress.
         self._estop_generation += 1
+        invalidate = getattr(self.policy, "invalidate", None)
+        if callable(invalidate):
+            try:
+                invalidate()
+            except Exception:  # noqa: BLE001 - estop must never fail on a policy hook
+                pass
         self.reason = reason
         self.state = StationState.STOPPING
         self._enter_safe_state()
@@ -276,11 +294,13 @@ class StationController:
             else:
                 self.driver.ramp_to(self.ready[: self.joint_count], max_vel=vel)
             self.target = self.ready.copy()
+            self._slew_state = self.ready.copy()
             self.hold_target = self.ready.copy()
         elif mode == "hold":
             _, pos, _ = self.driver.read_actuation()
             self.driver.write_actuation(np.asarray(pos, dtype=np.float64), now=self.clock())
             self.target = np.asarray(pos, dtype=np.float64).copy()
+            self._slew_state = self.target.copy()
             self.hold_target = self.target.copy()
         elif mode == "off":
             self.driver.torque_off()
@@ -361,6 +381,7 @@ class StationController:
         else:
             self.driver.ramp_to(self.ready[: self.joint_count], max_vel=vel)
         self.target = self.ready.copy()
+        self._slew_state = self.ready.copy()
         self.hold_target = self.ready.copy()
         self._filtered_target = self.ready.copy()
         self.last_action_feedback = self.ready.copy()
@@ -371,6 +392,7 @@ class StationController:
 
     def reset(self) -> None:
         self._filtered_target = self.ready.copy()
+        self._slew_state = self.ready.copy()
         self.target = self.ready.copy()
         self.hold_target = self.ready.copy()
         self.last_action_feedback = self.ready.copy()
@@ -547,6 +569,7 @@ class StationController:
             )
 
         self.target = target.copy()
+        self._slew_state = target.copy()
         self._filtered_target = target.copy()
         self.last_action_feedback = target.copy()
         self.hold_target = target.copy()
@@ -573,11 +596,29 @@ class StationController:
     def build_obs(self, observations: dict | None = None) -> np.ndarray | None:
         return self.task.build_obs(observations=observations)
 
-    def _map_contract_row(self, raw: np.ndarray, obs: np.ndarray | None) -> np.ndarray:
+    def _eef_seed(self) -> np.ndarray:
+        indices, _ = self.joint_layout()
+        if not indices:
+            return np.zeros(0, dtype=np.float64)
+        return np.asarray(self.target, dtype=np.float64)[indices].copy()
+
+    def _map_contract_row(
+        self, raw: np.ndarray, obs: np.ndarray | None, *, q_seed: np.ndarray | None = None
+    ) -> np.ndarray:
         arr = np.asarray(raw, dtype=np.float64)
         if arr.ndim != 1:
             raise PolicyFatal(f"policy returned invalid action row: {arr}")
-        if self.action_space != "joint" or self.action_schema is not None:
+        if self.action_space == "eef" and self.eef_mapper is not None and hasattr(self.eef_mapper, "solve_row"):
+            try:
+                mapped = np.asarray(
+                    self.eef_mapper.solve_row(arr, self._eef_seed() if q_seed is None else q_seed),
+                    dtype=np.float64,
+                ).reshape(-1)
+            except Exception as exc:  # noqa: BLE001 - PolicyFatal already carries IK failures
+                if isinstance(exc, (PolicyFatal, SafetyError)):
+                    raise
+                raise PolicyFatal(f"eef mapping failed: {exc}") from exc
+        elif self.action_space != "joint" or self.action_schema is not None:
             mapped = map_action_row(
                 arr,
                 joint_count=self.action_dim,
@@ -597,11 +638,24 @@ class StationController:
 
     def _map_chunk(self, raw: np.ndarray, obs: np.ndarray | None) -> np.ndarray:
         arr = np.asarray(raw, dtype=np.float64)
-        if arr.ndim != 2 or arr.shape[0] < 1 or arr.shape[1] != self.action_dim:
+        if arr.ndim != 2 or arr.shape[0] < 1 or arr.shape[1] != self.raw_action_dim:
             raise PolicyFatal(
                 f"policy returned invalid action chunk: shape={arr.shape}, "
-                f"expected [H, {self.action_dim}]"
+                f"expected [H, {self.raw_action_dim}]"
             )
+        if self.action_space == "eef" and self.eef_mapper is not None and hasattr(self.eef_mapper, "solve_chunk"):
+            try:
+                rows = np.asarray(self.eef_mapper.solve_chunk(arr, self._eef_seed()), dtype=np.float64)
+            except Exception as exc:  # noqa: BLE001
+                if isinstance(exc, (PolicyFatal, SafetyError)):
+                    raise
+                raise PolicyFatal(f"eef mapping failed: {exc}") from exc
+            if rows.ndim != 2 or rows.shape != (arr.shape[0], self.action_dim) or not np.isfinite(rows).all():
+                raise PolicyFatal(
+                    f"eef->joint mapper returned invalid chunk shape {rows.shape}, "
+                    f"expected ({arr.shape[0]}, {self.action_dim}) finite"
+                )
+            return rows
         rows = [self._map_contract_row(row, obs) for row in arr]
         return np.asarray(rows, dtype=np.float64)
 
@@ -656,7 +710,8 @@ class StationController:
             * np.minimum(speed_cap, self.max_velocities)
             * max(0.0, float(speed_scale))
         )
-        slewed = slew_limit(self.target, filtered, rate)
+        slewed = slew_limit(self._slew_state, filtered, rate)
+        self._slew_state = clamp_target(slewed, self.limits)
         if self.postprocess_level_offset.size:
             slewed = slewed - self.postprocess_level_offset
         self.target = clamp_target(slewed, self.limits)
@@ -681,6 +736,7 @@ class StationController:
         if not self.dry_run and hasattr(self.driver, "write_actuation"):
             self.driver.write_actuation(target, now=now)
         self.target = target.copy()
+        self._slew_state = target.copy()
         self._filtered_target = target.copy()
         self.last_action_feedback = target.copy()
         self.last_contract_action[:] = 0.0
@@ -694,6 +750,7 @@ class StationController:
         if not self.dry_run and hasattr(self.driver, "write_actuation"):
             self.driver.write_actuation(self.ready, now=now)
         self.target = self.ready.copy()
+        self._slew_state = self.ready.copy()
         self._filtered_target = self.ready.copy()
         self.last_action_feedback = self.ready.copy()
         self.last_contract_action[:] = 0.0
@@ -811,6 +868,32 @@ class StationController:
             self.last_command = now
             return StepResult(state=self.state.value, target=self.target.copy(), reason=self.reason)
 
+        # Feed observation ticks to window-based policies every tick (local, no network).
+        executed, remaining = self.chunk_player.progress(now) if self.chunk_player.active() else (0, 0)
+        observe = getattr(self.policy, "observe", None)
+        if callable(observe):
+            try:
+                try:
+                    observe(
+                        obs,
+                        timestamp=now,
+                        executed=executed,
+                        remaining=remaining,
+                        commanded=np.asarray(self.target, dtype=np.float64).copy(),
+                    )
+                except TypeError:
+                    observe(obs)
+            except PolicyFatal as exc:
+                self.policy_errors += 1
+                self.emergency_stop(f"policy observe failed: {exc}")
+                self.last_command = now
+                return StepResult(
+                    state=self.state.value,
+                    target=self.target.copy(),
+                    reason=self.reason,
+                    policy_error=str(exc),
+                )
+
         # Action-chunk playback: only call the policy when the chunk needs a refresh.
         if self.chunk_player.active() and not self.chunk_player.needs_refresh(now):
             sample = self.chunk_player.sample(now)
@@ -867,8 +950,8 @@ class StationController:
                 )
             if self.chunk_player.active():
                 sample = self.chunk_player.sample(now)
-                self.policy_errors += 1
                 if sample.expired:
+                    self.policy_errors += 1
                     self.emergency_stop(f"action chunk starvation: {exc}")
                     self.last_command = now
                     return StepResult(
@@ -933,7 +1016,16 @@ class StationController:
             if raw_arr.ndim == 2:
                 action_hz = getattr(self.policy, "action_hz", None) or self.policy_action_hz
                 rows = self._map_chunk(raw_arr, obs)
-                self.chunk_player.push(rows, now=now, action_hz=float(action_hz))
+                start_offset = 0
+                consumer = getattr(self.policy, "consume_install_offset", None)
+                if callable(consumer):
+                    try:
+                        start_offset = int(consumer())
+                    except Exception:  # noqa: BLE001
+                        start_offset = 0
+                self.chunk_player.push(
+                    rows, now=now, action_hz=float(action_hz), start_offset=start_offset
+                )
                 sample = self.chunk_player.sample(now)
                 self.policy_starve = 0
                 return self._apply_contract_action(

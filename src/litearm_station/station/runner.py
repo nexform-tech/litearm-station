@@ -380,7 +380,10 @@ def _run_robot_run_dry(
             joint_count = sum(1 for a in actuation if getattr(a, "kind", "joint") == "joint")
             ctrl_cfg = _control_config(cfg, arm_cfg, joint_count)
             camera_manager = CameraManager(cfg, driver=drv, background=True)
-            state_resolver = StateResolver(drv, actuation=actuation)
+            from ..perception import close_state_providers as _close_providers, load_state_providers
+
+            providers = load_state_providers(cfg, driver=drv)
+            state_resolver = StateResolver(drv, actuation=actuation, providers=providers)
             pol = policy or (policy_factory() if policy_factory else create_policy(
                 cfg,
                 creds,
@@ -388,6 +391,7 @@ def _run_robot_run_dry(
                 actuation_spec=actuation,
                 action_width=len(actuation),
                 camera_manager=camera_manager,
+                driver=drv,
             ))
             task_obj = make_task(
                 (cfg.robot.embodiment or "").strip(),
@@ -409,6 +413,10 @@ def _run_robot_run_dry(
                 action_schema=cfg.policy.action_schema,
                 action_dim=len(actuation),
             )
+            if getattr(pol, "action_space", "joint") == "eef" and getattr(pol, "eef_mapper", None) is not None:
+                from .eef import EefStateProvider
+
+                state_resolver.add_provider(EefStateProvider(proxy, pol.eef_mapper))
             resolver = ContractResolver(
                 cfg, proxy, state_resolver, camera_manager, actuation_spec=actuation, ready=ready_actuation
             )
@@ -483,6 +491,8 @@ def _run_robot_run_dry(
             }
         finally:
 
+            if "providers" in locals():
+                _close_providers(providers)
             if camera_manager is not None:
                 try:
                     camera_manager.close()
@@ -561,9 +571,19 @@ def run_robot_run(
             drv, actuation, arm.home, gripper_home=getattr(arm, "gripper_home", None)
         )
         joint_count = sum(1 for a in actuation if getattr(a, "kind", "joint") == "joint")
-        ctrl_cfg = _control_config(cfg, arm_cfg, joint_count)
+        ctrl_cfg = _control_config(
+            cfg,
+            arm_cfg,
+            joint_count,
+            actuators=[str(getattr(a, "name", f"actuator{i}")) for i, a in enumerate(actuation)],
+            limits=[[float(a.lower), float(a.upper)] for a in actuation],
+            checkpoint=cfg.policy.checkpoint,
+        )
         camera_manager = CameraManager(cfg, driver=drv, background=True)
-        state_resolver = StateResolver(drv, actuation=actuation)
+        from ..perception import close_state_providers as _close_providers, load_state_providers
+
+        providers = load_state_providers(cfg, driver=drv)
+        state_resolver = StateResolver(drv, actuation=actuation, providers=providers)
         if pol is None:
             pol = policy_factory() if policy_factory else create_policy(
                 cfg,
@@ -572,6 +592,7 @@ def run_robot_run(
                 actuation_spec=actuation,
                 action_width=len(actuation),
                 camera_manager=camera_manager,
+                driver=drv,
             )
         task = make_task(
             (cfg.robot.embodiment or "").strip(),
@@ -594,6 +615,11 @@ def run_robot_run(
             action_dim=len(actuation),
         )
         if pol is not None:
+            space = getattr(pol, "action_space", "joint") or "joint"
+            if space == "eef" and getattr(pol, "eef_mapper", None) is not None:
+                from .eef import EefStateProvider
+
+                state_resolver.add_provider(EefStateProvider(drv, pol.eef_mapper))
             resolver = ContractResolver(
                 cfg,
                 drv,
@@ -738,6 +764,8 @@ def run_robot_run(
                 print(f"[robot run] home warning: {exc}", file=sys.stderr)
         if link is not None:
             link.close("OFFLINE")
+        if "providers" in locals():
+            _close_providers(providers)
         if camera_manager is not None:
             try:
                 camera_manager.close()

@@ -218,6 +218,9 @@ class ContractResolver:
             required = caps.get("required_video_roles")
             if isinstance(required, (list, tuple, set)):
                 roles.update(str(v) for v in required)
+        for cap in self._required_capabilities(policy, model):
+            if cap.startswith("video.") and len(cap) > len("video."):
+                roles.add(cap.split(".", 1)[1])
         return roles
 
     def preflight(
@@ -234,7 +237,7 @@ class ContractResolver:
         warnings: list[str] = []
         missing_parts: list[str] = []
         missing_video: list[str] = []
-        _ = action_space
+        space = str(action_space or getattr(getattr(self.cfg, "policy", None), "action_space", "joint") or "joint")
 
         if isinstance(policy, Mapping) and embodiment_config is None:
             embodiment_config = policy
@@ -266,13 +269,63 @@ class ContractResolver:
         except ValueError as exc:
             errors.append(str(exc))
 
-        # Action width match (client consumes actuator targets directly).
+        # Action width / part mapping match.
         if action_plan is not None and self.actuation:
-            if action_plan.action_width != len(self.actuation):
-                errors.append(
-                    f"contract action width {action_plan.action_width} does not match actuator "
-                    f"count {len(self.actuation)}"
-                )
+            if space == "eef":
+                try:
+                    from .station.eef import parse_eef_action_parts
+
+                    rotation = str(
+                        (getattr(getattr(self.cfg, "policy", None), "eef", None) or {}).get(
+                            "rotation", "rot6"
+                        )
+                        if isinstance(getattr(getattr(self.cfg, "policy", None), "eef", None), Mapping)
+                        else "rot6"
+                    )
+                    parse_eef_action_parts(
+                        [(part.name, part.start, part.end) for part in action_plan.parts],
+                        rotation=rotation,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"invalid EEF action contract: {exc}")
+            else:
+                if action_plan.action_width != len(self.actuation):
+                    errors.append(
+                        f"contract action width {action_plan.action_width} does not match actuator "
+                        f"count {len(self.actuation)}"
+                    )
+                elif isinstance(config, Mapping):
+                    try:
+                        from .station.action_transform import check_action_part_mapping
+
+                        transform_cfg = getattr(getattr(self.cfg, "policy", None), "action_transform", None)
+                        mapping_errors = check_action_part_mapping(
+                            config, self.actuation, transform_cfg
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        mapping_errors = [str(exc)]
+                    for msg in mapping_errors:
+                        errors.append(f"action part mapping: {msg}")
+
+        # Required capabilities vs enabled perception providers.
+        required_caps = self._required_capabilities(policy, model)
+        if required_caps:
+            enabled_caps = []
+            caps_getter = getattr(self.state_resolver, "capabilities", None)
+            if callable(caps_getter):
+                try:
+                    enabled_caps = [str(c) for c in (caps_getter() or ())]
+                except Exception:  # noqa: BLE001
+                    enabled_caps = []
+            for cap in required_caps:
+                if cap.startswith("video."):
+                    continue  # checked by required video role handling below
+                if cap not in enabled_caps:
+                    errors.append(
+                        f"missing capability {cap!r} (required_capabilities: {', '.join(required_caps)}); "
+                        "install/enable a perception provider declaring this capability in "
+                        "station.yaml perception.providers"
+                    )
 
         # State parts availability.
         if obs_plan is not None:
@@ -361,6 +414,9 @@ class ContractResolver:
         res = self.preflight(policy, **kwargs)
         available = sorted(self.state_resolver.available_parts())
         _ = core_part_widths  # keep import available for callers
+        space = kwargs.get("action_space") or getattr(
+            getattr(self.cfg, "policy", None), "action_space", "joint"
+        ) or "joint"
         return {
             "ok": res.ok,
             "errors": list(res.errors),
@@ -371,6 +427,9 @@ class ContractResolver:
             "observation_parts": res.observation_plan.required_parts if res.observation_plan else {},
             "video_roles": list(res.observation_plan.video_roles) if res.observation_plan else [],
             "available_state_parts": available,
+            "action_space": space,
+            "action_width": res.action_plan.action_width if res.action_plan else 0,
+            "action_parts": list(res.action_plan.names) if res.action_plan else [],
         }
 
 

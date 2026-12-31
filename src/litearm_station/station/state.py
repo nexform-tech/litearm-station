@@ -127,6 +127,7 @@ class StateResolver:
         *,
         actuation: Sequence[Any] | None = None,
         clock=time.monotonic,
+        providers: Sequence[Any] | None = None,
     ) -> None:
         self.driver = driver
         if actuation is None and driver is not None and hasattr(driver, "actuation_spec"):
@@ -135,6 +136,81 @@ class StateResolver:
         self.clock = clock
         self.load_warnings: list[str] = []
         self._local_parts: dict[str, int] | None = None
+        self.providers: list[Any] = []
+        self._provider_parts_cache: dict[str, int] | None = None
+        for provider in providers or ():
+            self.add_provider(provider)
+
+    def add_provider(self, provider: Any) -> None:
+        if provider is None:
+            return
+        parts = self._read_provider_parts(provider)
+        existing = set(core_part_widths(self.actuation)) | set(self._driver_local_parts())
+        for name in parts:
+            if name in existing:
+                self.load_warnings.append(
+                    f"state part {name!r} is provided by both a core/driver source and "
+                    f"perception provider {getattr(provider, 'name', type(provider).__name__)!r}; "
+                    "the perception provider wins"
+                )
+        self.providers.append(provider)
+        self._provider_parts_cache = None
+
+    def _read_provider_parts(self, provider: Any) -> dict[str, int]:
+        getter = getattr(provider, "parts", None)
+        if not callable(getter):
+            return {}
+        try:
+            raw = getter() or {}
+        except Exception as exc:  # noqa: BLE001
+            self.load_warnings.append(
+                f"perception provider {getattr(provider, 'name', type(provider).__name__)} parts() failed: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            return {}
+        parts: dict[str, int] = {}
+        if isinstance(raw, Mapping):
+            for name, width in raw.items():
+                if (
+                    isinstance(name, str)
+                    and name
+                    and isinstance(width, int)
+                    and not isinstance(width, bool)
+                    and width > 0
+                ):
+                    parts[name] = width
+        return parts
+
+    def _provider_parts(self) -> dict[str, int]:
+        if self._provider_parts_cache is not None:
+            return self._provider_parts_cache
+        merged: dict[str, int] = {}
+        for provider in self.providers:
+            for name, width in self._read_provider_parts(provider).items():
+                if name in merged and merged[name] != width:
+                    self.load_warnings.append(
+                        f"state part {name!r} width {width} from provider "
+                        f"{getattr(provider, 'name', type(provider).__name__)!r} overrides width {merged[name]}"
+                    )
+                merged[name] = width
+        self._provider_parts_cache = merged
+        return merged
+
+    def capabilities(self) -> list[str]:
+        caps: list[str] = []
+        for provider in self.providers:
+            getter = getattr(provider, "capabilities", None)
+            if not callable(getter):
+                continue
+            try:
+                raw = getter()
+            except Exception:  # noqa: BLE001
+                continue
+            for item in raw or ():
+                text = str(item)
+                if text and text not in caps:
+                    caps.append(text)
+        return caps
 
     def _driver_local_parts(self) -> dict[str, int]:
         if self._local_parts is not None:
@@ -169,6 +245,8 @@ class StateResolver:
         for name, width in self._driver_local_parts().items():
             if name not in merged:
                 merged[name] = width
+        for name, width in self._provider_parts().items():
+            merged[name] = width
         return merged
 
     def observation_parts(self) -> dict[str, int]:
@@ -218,6 +296,8 @@ class StateResolver:
         pos_arr = None if pos is None else np.asarray(pos, dtype=np.float64).reshape(-1)
         vel_arr = None if vel is None else np.asarray(vel, dtype=np.float64).reshape(-1)
         local_available = self._driver_local_parts()
+        provider_parts = self._provider_parts()
+        provider_requests: dict[Any, dict[str, int]] = {}
         explicit = dict(observations or {})
 
         out: dict[str, np.ndarray] = {}
@@ -240,6 +320,16 @@ class StateResolver:
             if name in explicit and explicit[name] is not None:
                 accept(name, width, explicit[name])
                 continue
+            if name in provider_parts:
+                if width > 0 and provider_parts[name] != width:
+                    missing.append(name)
+                    reasons[name] = f"provider width {provider_parts[name]} != contract width {width}"
+                    continue
+                for provider in self.providers:
+                    if name in self._read_provider_parts(provider):
+                        provider_requests.setdefault(id(provider), (provider, {}))[1][name] = width
+                        break
+                continue
             if pos_arr is not None and vel_arr is not None and core_kind(name, width, self.actuation) is not None:
                 value = resolve_core_values(
                     name, width, actuation=self.actuation, pos=pos_arr, vel=vel_arr
@@ -259,6 +349,32 @@ class StateResolver:
                 continue
             missing.append(name)
             reasons[name] = "no driver local state provider"
+
+        if provider_requests:
+            for entry in provider_requests.values():
+                provider, requested = entry
+                try:
+                    fetched_provider = provider.read(requested, now=now)
+                except Exception as exc:  # noqa: BLE001
+                    for name in requested:
+                        missing.append(name)
+                        reasons[name] = (
+                            f"provider {getattr(provider, 'name', '?')} error: "
+                            f"{type(exc).__name__}: {exc}"
+                        )
+                    continue
+                if not isinstance(fetched_provider, Mapping):
+                    for name in requested:
+                        missing.append(name)
+                        reasons[name] = "perception provider returned invalid mapping"
+                    continue
+                for name, width in requested.items():
+                    value = fetched_provider.get(name)
+                    if value is None:
+                        missing.append(name)
+                        reasons[name] = "missing"
+                    else:
+                        accept(name, width, value)
 
         if local_requests:
             reader = getattr(self.driver, "read_local_state_parts", None)

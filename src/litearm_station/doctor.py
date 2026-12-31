@@ -44,16 +44,65 @@ def _check_model_contract(
             try:
                 actuation = tuple(drv.actuation_spec())
                 manager = CameraManager(cfg, driver=drv, background=False)
-                state_resolver = StateResolver(drv, actuation=actuation)
+                from .perception import close_state_providers, load_state_providers
+
+                providers = []
+                try:
+                    providers = load_state_providers(cfg, driver=drv)
+                except Exception as exc:  # noqa: BLE001
+                    record("perception providers", False, str(exc))
+                state_resolver = StateResolver(drv, actuation=actuation, providers=providers)
+                for warning in state_resolver.load_warnings:
+                    record("state provider warning", True, warning, warn_only=True)
                 resolver = ContractResolver(cfg, drv, state_resolver, manager, actuation_spec=actuation)
                 contract = getattr(matched, "embodiment_config", None)
-                report = resolver.report(None, embodiment_config=contract)
+                space = "joint"
+                if isinstance(contract, dict):
+                    try:
+                        from .station.tasks import parse_action_spans
+
+                        if any(
+                            name == "eef_xyz" or name.endswith("_eef_xyz")
+                            for name, _s, _e in parse_action_spans(contract)
+                        ):
+                            space = "eef"
+                    except Exception:  # noqa: BLE001
+                        pass
+                if space == "eef":
+                    get_solver = getattr(drv, "pose_ik_solver", None)
+                    solver = None
+                    if callable(get_solver):
+                        try:
+                            solver = get_solver()
+                        except Exception:  # noqa: BLE001
+                            solver = None
+                    if solver is not None and isinstance(contract, dict):
+                        try:
+                            from .station.eef import EefStateProvider, EefToJointMap
+                            from .station.tasks import parse_action_spans
+
+                            mapper = EefToJointMap(
+                                solver,
+                                actuation,
+                                action_spans=parse_action_spans(contract),
+                                eef_cfg=getattr(cfg.policy, "eef", None),
+                            )
+                            state_resolver.add_provider(EefStateProvider(drv, mapper))
+                        except Exception as exc:  # noqa: BLE001
+                            record("eef state", False, str(exc))
+                report = resolver.report(
+                    None,
+                    embodiment_config=contract,
+                    model=matched,
+                    action_space=space,
+                    action_hz=getattr(matched, "action_hz", None) or cfg.policy.action_hz,
+                )
                 if report["ok"]:
                     record(
                         "model contract",
                         True,
-                        f"{model_id}: parts={list(report['observation_parts'])} "
-                        f"roles={report['video_roles']} "
+                        f"{model_id}: action_space={space} parts={list(report['observation_parts'])} "
+                        f"action_parts={report.get('action_parts')} roles={report['video_roles']} "
                         f"available={report['available_state_parts']}",
                     )
                 else:
@@ -61,6 +110,68 @@ def _check_model_contract(
                 for warning in report["warnings"]:
                     stdout_detail = f"{model_id}: {warning}"
                     record("model contract warning", True, stdout_detail, warn_only=True)
+                if space == "eef":
+                    get_solver = getattr(drv, "pose_ik_solver", None)
+                    solver = None
+                    if callable(get_solver):
+                        try:
+                            solver = get_solver()
+                        except Exception:  # noqa: BLE001
+                            solver = None
+                    if solver is None:
+                        record("eef ik", False, "driver has no local pose_ik_solver; EEF action_space unavailable")
+                    else:
+                        frames = list(getattr(solver, "frames", ()) or ())
+                        record(
+                            "eef ik",
+                            True,
+                            f"local pose IK frames={frames} default={getattr(solver, 'default_frame', None)} "
+                            f"configured frame={cfg.policy.eef.get('frame', 'tool') if isinstance(cfg.policy.eef, dict) else 'tool'}",
+                        )
+                # postprocess diagnostics
+                try:
+                    from .config import resolve_postprocess, video_role_map
+                    from .policy_client import fetch_contract_extras, fetch_trained_inputs, trained_input_warnings
+
+                    extras = fetch_contract_extras(settings, model_id)
+                    defaults = extras.get("postprocess") if isinstance(extras, dict) else None
+                    names = [getattr(a, "name", str(a)) for a in actuation]
+                    limits = [[float(a.lower), float(a.upper)] for a in actuation]
+                    resolved = resolve_postprocess(
+                        cfg,
+                        actuators=names,
+                        limits=limits,
+                        checkpoint=model_id,
+                        model_defaults=defaults if isinstance(defaults, dict) else None,
+                        device_id=(cfg.robot.id or cfg.robot.serial or "local"),
+                    )
+                    if resolved["errors"]:
+                        record("postprocess", False, "; ".join(resolved["errors"]))
+                    else:
+                        record(
+                            "postprocess",
+                            True,
+                            f"effective={resolved['effective']} sources={resolved['sources']} "
+                            f"model_defaults={'yes' if resolved['model_defaults'] else 'none'} "
+                            f"calibrated_at={resolved['calibrated_at'] or '-'}",
+                        )
+                    for warning in resolved["warnings"]:
+                        record("postprocess warning", True, warning, warn_only=True)
+                    trained = fetch_trained_inputs(settings, model_id)
+                    if trained:
+                        role_map = video_role_map(cfg)
+                        camera_sizes = {}
+                        for role, cam_name in role_map.items():
+                            cam = cfg.cameras.get(cam_name)
+                            if cam is not None:
+                                camera_sizes[role] = (int(cam.width), int(cam.height))
+                        for warning in trained_input_warnings(
+                            trained, model_id, camera_sizes=camera_sizes, prompt=cfg.live.prompt
+                        ):
+                            record("trained_inputs", True, warning, warn_only=True)
+                except Exception as exc:  # noqa: BLE001
+                    record("postprocess", False, f"{type(exc).__name__}: {exc}")
+                close_state_providers(providers)
                 state_resolver.close()
                 manager.close()
             finally:
@@ -156,11 +267,13 @@ def run_doctor(
     )
     if plugins:
         from .drivers import discover_driver_plugins
+        from .perception import STATION_STATE_PROVIDER_REGISTRY
 
         record(
             "plugins",
             True,
-            f"drivers={sorted(discover_driver_plugins())} camera_types={camera_types}",
+            f"drivers={sorted(discover_driver_plugins())} camera_types={camera_types} "
+            f"state_providers={sorted(STATION_STATE_PROVIDER_REGISTRY)}",
         )
 
     if not skip_policy and cfg.policy.backend == "platform":

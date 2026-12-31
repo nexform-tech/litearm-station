@@ -76,3 +76,11 @@ litearm setup --serial <稳定序列号> --name ...   # 绑定并自动保存 de
 - [文档索引](docs/index.zh-CN.md)
 - [安装与验证](docs/setup.zh-CN.md)
 - [架构](docs/architecture.zh-CN.md)
+
+## VLA 接入扩展
+
+支持 `litearm models list`、`litearm policy postprocess show|import|set|calibrate|reset`、
+`litearm calibrate tcp`，以及 `/api/models`、`/api/policy/postprocess`（含 `/calibrate` 与 `DELETE /calibration`）。
+`station.yaml` 新增 `policy.obs_window/obs_fps/async_prefetch/sync_above_ms/action_space/eef/action_transform/
+prompt_hot_reload` 与 `perception.providers/config`；EEF 走本地驱动 `pose_ik_solver()`，不引入 `dream_ik`。
+详见 `docs/setup.md` 与 `docs/architecture.md`。

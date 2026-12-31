@@ -60,6 +60,9 @@ def _parser() -> argparse.ArgumentParser:
     _doctor(sub)
     _robot(sub)
     _gui(sub)
+    _models(sub)
+    _policy(sub)
+    _calibrate(sub)
     return parser
 
 
@@ -105,6 +108,58 @@ def _devices(sub) -> None:
     p = sub.add_parser("devices", help="List devices in the key's tenant")
     p.add_argument("--json", action="store_true", dest="as_json")
     p.add_argument("--limit", type=int, default=100)
+
+
+def _models(sub) -> None:
+    p = sub.add_parser("models", help="List platform models")
+    commands = p.add_subparsers(dest="models_command", required=True)
+    listing = commands.add_parser("list", help="List models compatible with this station")
+    listing.add_argument("--json", action="store_true", dest="as_json")
+    listing.add_argument("--all", action="store_true", dest="all_models", help="Include other embodiments / non-servable models")
+
+
+def _policy(sub) -> None:
+    p = sub.add_parser("policy", help="Inspect and edit policy settings")
+    commands = p.add_subparsers(dest="policy_command", required=True)
+    pp = commands.add_parser("postprocess", help="Policy postprocess configuration and calibration")
+    pp_commands = pp.add_subparsers(dest="postprocess_command", required=True)
+
+    show = pp_commands.add_parser("show", help="Show effective postprocess, sources and warnings")
+    show.add_argument("--json", action="store_true", dest="as_json")
+    show.add_argument("--checkpoint", default=None)
+
+    imp = pp_commands.add_parser("import", help="Import model postprocess defaults")
+    imp.add_argument("--checkpoint", default=None)
+    imp.add_argument("--write", action="store_true")
+
+    setter = pp_commands.add_parser("set", help="Validate and write policy.postprocess to station.yaml")
+    setter.add_argument("--ready", nargs="+", default=None)
+    setter.add_argument("--span", nargs="+", default=None)
+    setter.add_argument("--ema-alpha", type=float, default=None)
+    setter.add_argument("--max-speed", type=float, default=None)
+    setter.add_argument("--level-offset", nargs="+", default=None)
+
+    cal = pp_commands.add_parser("calibrate", help="Measure level_offset on the robot")
+    cal.add_argument("--duration", type=float, default=3.0)
+    cal.add_argument("--checkpoint", default=None)
+    cal.add_argument("--apply", action="store_true")
+    cal.add_argument("--yes", action="store_true")
+
+    reset = pp_commands.add_parser("reset", help="Remove device calibration / station.yaml fields")
+    group = reset.add_mutually_exclusive_group()
+    group.add_argument("--level-offset", action="store_true")
+    group.add_argument("--all", action="store_true", dest="reset_all")
+
+
+def _calibrate(sub) -> None:
+    p = sub.add_parser("calibrate", help="Calibration tools")
+    commands = p.add_subparsers(dest="calibrate_command", required=True)
+    tcp = commands.add_parser("tcp", help="Show or set the EEF TCP offset")
+    tcp.add_argument("--show", action="store_true")
+    tcp.add_argument("--reset", action="store_true")
+    tcp.add_argument("--xyz", nargs=3, type=float, default=None)
+    tcp.add_argument("--rpy", nargs=3, type=float, default=None)
+    tcp.add_argument("--yes", action="store_true")
 
 
 def _doctor(sub) -> None:
@@ -189,6 +244,12 @@ def _dispatch(args) -> int:
         return _cmd_robot(args)
     if args.command == "gui":
         return _cmd_gui(args)
+    if args.command == "models":
+        return _cmd_models(args)
+    if args.command == "policy":
+        return _cmd_policy(args)
+    if args.command == "calibrate":
+        return _cmd_calibrate(args)
     raise SystemExit(f"unknown command: {args.command}")
 
 
@@ -385,12 +446,8 @@ def _cmd_robot(args) -> int:
             cfg.policy.checkpoint = args.checkpoint
             if not cfg.live.model:
                 cfg.live.model = args.checkpoint
-        if getattr(args, "action_space", None) and args.action_space != "joint":
-            print(
-                "error: --action-space eef needs an explicit EEF->joint mapping; only 'joint' is supported",
-                file=sys.stderr,
-            )
-            return EXIT_ERROR
+        if getattr(args, "action_space", None):
+            cfg.policy.action_space = args.action_space
         result = run_robot_run(
             cfg,
             creds,
@@ -476,6 +533,216 @@ def _cmd_robot_report(args, cfg, creds) -> int:
             line(len(rows) > 0, "trace", f"{len(rows)} lines in {path}")
     print(f"[report] {'PROBLEM' if problems else 'PASS'} ({problems} problem(s))")
     return EXIT_ERROR if problems else EXIT_OK
+
+
+# -- models / policy / calibrate ---------------------------------------------------
+
+
+def _cmd_models(args) -> int:
+    from .gui.service import StationService
+
+    creds, cfg, creds_path, cfg_path = _load(args)
+    if args.models_command == "list":
+        service = StationService(
+            cfg, creds, cfg_path=cfg_path, creds_path=creds_path, local=True, log_interval_s=3600.0
+        )
+        res = service.list_models(include_all=bool(args.all_models))
+        if args.as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2, default=str))
+            return EXIT_OK if res.get("ok") else EXIT_ERROR
+        if not res.get("ok"):
+            err = res.get("error") or {}
+            print(f"error: {err.get('type', 'error')}: {err.get('message', 'model list failed')}", file=sys.stderr)
+            return EXIT_ERROR
+        if not res.get("models"):
+            print("no models")
+            return EXIT_OK
+        for item in res["models"]:
+            mark = "*" if item.get("current") else " "
+            status = "compatible" if item.get("compatible") else "incompatible"
+            reasons = ("; ".join(item.get("reasons") or [])) if not item.get("compatible") else ""
+            print(
+                f"{mark} {item.get('id')} [{status}] embodiment={item.get('embodiment')} "
+                f"action_space={item.get('action_space')} hz={item.get('action_hz')}"
+                + (f" reasons={reasons}" if reasons else "")
+            )
+        return EXIT_OK
+    raise SystemExit(f"unknown models command: {args.models_command}")
+
+
+def _parse_float_list(values) -> list[float]:
+    items: list[str] = []
+    for value in values or ():
+        items.extend(part for part in str(value).replace(",", " ").split() if part)
+    return [float(part) for part in items]
+
+
+def _cmd_policy(args) -> int:
+    from .gui.service import StationService
+
+    creds, cfg, creds_path, cfg_path = _load(args)
+    if args.policy_command != "postprocess":
+        raise SystemExit(f"unknown policy command: {args.policy_command}")
+    command = args.postprocess_command
+    applying = args.apply if command == "calibrate" else False
+    _ = applying
+    service = StationService(
+        cfg, creds, cfg_path=cfg_path, creds_path=creds_path, local=True, log_interval_s=3600.0
+    )
+    if command == "show":
+        info = service.postprocess_info(checkpoint=getattr(args, "checkpoint", None))
+        if args.as_json:
+            print(json.dumps(info, ensure_ascii=False, indent=2, default=str))
+        else:
+            eff = info.get("effective") or {}
+            print(f"checkpoint: {info.get('checkpoint')}")
+            print(f"enabled: {eff != {} or not info.get('errors')}")
+            for key in ("window", "ema_alpha", "max_speed", "level_offset"):
+                if key in eff:
+                    print(f"{key}: {eff[key]}  (source: {(info.get('sources') or {}).get(key, '-')})")
+            if not eff:
+                print("(no postprocess configured)")
+            defaults = info.get("model_defaults")
+            print(f"model_defaults: {defaults if defaults is not None else '模型未声明 postprocess 默认值'}")
+            cal = info.get("calibration") or {}
+            if cal.get("present"):
+                print(
+                    f"device_calibration: valid={cal.get('valid')} calibrated_at={cal.get('calibrated_at')} "
+                    f"checkpoint={cal.get('checkpoint')}"
+                )
+                if cal.get("invalid_reason"):
+                    print(f"calibration_invalid: {cal.get('invalid_reason')}")
+            else:
+                print("device_calibration: none")
+            for warning in info.get("warnings") or []:
+                print(f"warning: {warning}")
+            for err in info.get("errors") or []:
+                print(f"error: {err}", file=sys.stderr)
+        return EXIT_OK if info.get("ok") else EXIT_ERROR
+    if command == "import":
+        res = service.import_postprocess_defaults(args.checkpoint or None, write=bool(args.write))
+        if args.as_json if hasattr(args, "as_json") else False:
+            print(json.dumps(res, ensure_ascii=False, indent=2, default=str))
+        if not res.get("ok"):
+            print(f"error: {res.get('error')}", file=sys.stderr)
+            return EXIT_ERROR
+        print(f"model_defaults: {json.dumps(res.get('model_defaults'), ensure_ascii=False, default=str)}")
+        if res.get("written"):
+            print("written to station.yaml")
+        elif not args.write:
+            print("dry-run: pass --write to save into station.yaml")
+        return EXIT_OK
+    if command == "set":
+        existing = dict(cfg.policy.postprocess) if isinstance(cfg.policy.postprocess, dict) else {}
+        if args.ready is not None or args.span is not None:
+            window = dict(existing.get("window") or {}) if isinstance(existing.get("window"), dict) else {}
+            if args.ready is not None:
+                window["ready"] = _parse_float_list(args.ready)
+            if args.span is not None:
+                window["span"] = _parse_float_list(args.span)
+            existing["window"] = window
+        if args.ema_alpha is not None:
+            existing["ema_alpha"] = float(args.ema_alpha)
+        if args.max_speed is not None:
+            existing["max_speed"] = float(args.max_speed)
+        if args.level_offset is not None:
+            existing["level_offset"] = _parse_float_list(args.level_offset)
+        info = service.update_postprocess(existing or None)
+        print(json.dumps(info.get("effective"), ensure_ascii=False, indent=2, default=str))
+        print(f"saved to {cfg_path}")
+        return EXIT_OK
+    if command == "calibrate":
+        if not args.yes:
+            if not sys.stdin.isatty():
+                print("error: --yes is required for non-interactive calibration", file=sys.stderr)
+                return EXIT_ERROR
+            answer = input("Calibration will briefly hold the home/ready pose. Continue? [y/N]: ").strip().lower()
+            if answer not in ("y", "yes"):
+                print("aborted")
+                return EXIT_ERROR
+        service.start()
+        try:
+            res = service.calibrate_postprocess(
+                duration_s=float(args.duration),
+                apply=bool(args.apply),
+                checkpoint=args.checkpoint or None,
+            )
+        finally:
+            service.shutdown()
+        print(json.dumps(res, ensure_ascii=False, indent=2, default=str))
+        if not res.get("ok"):
+            print(f"error: {res.get('error')}", file=sys.stderr)
+            return EXIT_ERROR
+        if not res.get("applied"):
+            print("preview only: pass --apply to save the device calibration", file=sys.stderr)
+        return EXIT_OK
+    if command == "reset":
+        removed = service.delete_postprocess_calibration()
+        print(f"device calibration deleted={removed.get('deleted')}")
+        if args.reset_all:
+            service.update_postprocess(None)
+            print("station.yaml policy.postprocess cleared")
+        elif args.level_offset:
+            existing = dict(cfg.policy.postprocess) if isinstance(cfg.policy.postprocess, dict) else {}
+            existing.pop("level_offset", None)
+            if existing:
+                service.update_postprocess(existing)
+            else:
+                service.update_postprocess(None)
+            print("station.yaml level_offset removed")
+        return EXIT_OK
+    raise SystemExit(f"unknown policy postprocess command: {command}")
+
+
+def _cmd_calibrate(args) -> int:
+    from .config import save_station_config, validate_station_config
+
+    creds, cfg, creds_path, cfg_path = _load(args)
+    _ = creds
+    if args.calibrate_command != "tcp":
+        raise SystemExit(f"unknown calibrate command: {args.calibrate_command}")
+    eef = dict(cfg.policy.eef) if isinstance(cfg.policy.eef, dict) else {}
+    tcp = dict(eef.get("tcp") or {"xyz": [0.0, 0.0, 0.0], "rpy": [0.0, 0.0, 0.0]})
+    current_xyz = [float(v) for v in (tcp.get("xyz") or [0.0, 0.0, 0.0])]
+    current_rpy = [float(v) for v in (tcp.get("rpy") or [0.0, 0.0, 0.0])]
+    if args.reset:
+        new_xyz, new_rpy = [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]
+    elif args.xyz is not None or args.rpy is not None:
+        new_xyz = list(args.xyz) if args.xyz is not None else current_xyz
+        new_rpy = list(args.rpy) if args.rpy is not None else current_rpy
+        if not args.yes:
+            if not sys.stdin.isatty():
+                print("error: --yes is required to write TCP calibration", file=sys.stderr)
+                return EXIT_ERROR
+            answer = input(
+                f"Write TCP xyz={new_xyz} rpy={new_rpy} to station.yaml? Confirm measured on the real gripper [y/N]: "
+            ).strip().lower()
+            if answer not in ("y", "yes"):
+                print("aborted")
+                return EXIT_ERROR
+    else:
+        new_xyz, new_rpy = current_xyz, current_rpy
+    print(f"frame: {eef.get('frame', 'tool')}")
+    print(f"tcp xyz (m): {current_xyz}")
+    print(f"tcp rpy (rad): {current_rpy}")
+    if args.show or (args.xyz is None and args.rpy is None and not args.reset):
+        return EXIT_OK
+    eef["tcp"] = {"xyz": [float(v) for v in new_xyz], "rpy": [float(v) for v in new_rpy]}
+    cfg.policy.eef = eef
+    validate_station_config(cfg)
+    save_station_config(cfg, cfg_path)
+    try:
+        from .config import load_calibration, save_calibration
+
+        device_id = (cfg.robot.id or cfg.robot.serial or "local").strip() or "local"
+        cal = load_calibration(device_id)
+        if isinstance(cal, dict) and "level_offset" in cal:
+            cal["tcp"] = eef["tcp"]
+            save_calibration(device_id, cal)
+    except Exception:  # noqa: BLE001
+        pass
+    print(f"saved tcp xyz={new_xyz} rpy={new_rpy} to {cfg_path}")
+    return EXIT_OK
 
 
 # -- gui ---------------------------------------------------------------------------

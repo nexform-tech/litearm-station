@@ -62,6 +62,7 @@ _FAKE_OPTION_KEYS = {
     "embodiment",
     "gripper_range",
     "gripper",
+    "target_bias",
 }
 
 

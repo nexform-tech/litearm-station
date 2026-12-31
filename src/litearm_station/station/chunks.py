@@ -80,7 +80,14 @@ class ChunkPlayer:
         self.chunk = None
         self.last_phase = ""
 
-    def push(self, rows: np.ndarray, *, now: float, action_hz: float) -> ActionChunk:
+    def push(
+        self,
+        rows: np.ndarray,
+        *,
+        now: float,
+        action_hz: float,
+        start_offset: int = 0,
+    ) -> ActionChunk:
         arr = np.asarray(rows, dtype=np.float64)
         if arr.ndim == 1:
             arr = arr.reshape(1, -1)
@@ -92,8 +99,11 @@ class ChunkPlayer:
             raise ValueError("action chunk contains non-finite values")
         if not np.isfinite(action_hz) or action_hz <= 0:
             raise ValueError(f"action_hz must be > 0, got {action_hz}")
-        if self.chunk is not None and self.chunk.end_time is not None:
-            pass
+        if isinstance(start_offset, bool) or not isinstance(start_offset, int) or start_offset < 0:
+            raise ValueError(f"start_offset must be a non-negative integer, got {start_offset!r}")
+        offset = min(int(start_offset), arr.shape[0] - 1)
+        if offset:
+            arr = arr[offset:]
         chunk = ActionChunk(
             rows=arr,
             action_hz=float(action_hz),
@@ -104,6 +114,17 @@ class ChunkPlayer:
         self.chunk = chunk
         self.chunks_received += 1
         return chunk
+
+    def progress(self, now: float) -> tuple[int, int]:
+        """Rows executed since the active chunk was installed and rows still queued."""
+        chunk = self.chunk
+        if chunk is None:
+            return 0, 0
+        elapsed = max(0.0, float(now) - chunk.start_time)
+        executed = int(elapsed * chunk.action_hz)
+        executed = min(max(0, executed), chunk.horizon)
+        remaining = max(0, chunk.horizon - 1 - executed)
+        return executed, remaining
 
     def active(self) -> bool:
         return self.chunk is not None

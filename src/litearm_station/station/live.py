@@ -287,6 +287,7 @@ class LiveViewBridge:
         camera_manager: Any = None,
         log: Callable[[str, str], None] | None = None,
         lease_guard: Callable[[], bool] | None = None,
+        prompt_handler: Callable[[str], Any] | None = None,
     ) -> None:
         validate_station_config(cfg)
         self.cfg = cfg
@@ -297,6 +298,7 @@ class LiveViewBridge:
         self._camera_factory = camera_factory
         self._log_cb = log
         self._lease_guard = lease_guard
+        self._prompt_handler = prompt_handler
         self.robot_id = (cfg.live.robot_id or device_id or cfg.robot.id).strip()
         self.relay_url = (cfg.live.relay_url or creds.resolved_gateway_url(cfg)).rstrip("/")
         self.model = (cfg.live.model or cfg.policy.checkpoint).strip()
@@ -683,11 +685,20 @@ class LiveViewBridge:
         if value == "reset":
             return self._dispatch_command("reset")
         if value == "prompt":
+            prompt = None
             if client is not None:
                 prompt = client.get_prompt()
                 if prompt:
                     self.set_task(prompt)
             if self._status == "running":
+                if self._prompt_handler is not None and prompt:
+                    try:
+                        handled = self._prompt_handler(prompt)
+                    except Exception as exc:  # noqa: BLE001 - report to page, keep running
+                        self._log("warn", f"live prompt update failed: {type(exc).__name__}: {exc}")
+                        handled = False
+                    if handled:
+                        return {"state": self._status}
                 return self._dispatch_command("stop")
             return {"state": self._status}
         return None

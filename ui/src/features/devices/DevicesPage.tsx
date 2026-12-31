@@ -11,7 +11,7 @@ import { Table, Td, Th } from '@/components/ui/table'
 import { stationClient } from '@/lib/stationClient'
 import { useStation } from '@/lib/useStation'
 import { cn } from '@/lib/utils'
-import type { AuthStatus, DeviceRecord, StationConfigResponse } from '@/lib/types'
+import type { AuthStatus, DeviceRecord, ModelRecord, StationConfigResponse } from '@/lib/types'
 
 interface WizardState {
   serial: string
@@ -84,6 +84,8 @@ export function DevicesPage() {
   const [ports, setPorts] = useState<string[]>([])
   const [cameras, setCameras] = useState<string[]>([])
   const [driverModes, setDriverModes] = useState<string[]>([])
+  const [models, setModels] = useState<ModelRecord[]>([])
+  const [modelsError, setModelsError] = useState('')
   const [loginForm, setLoginForm] = useState({ api_key: '', api_url: '', gateway_url: '', data_url: '' })
   const [wizard, setWizard] = useState<WizardState>(EMPTY_WIZARD)
   const [dryRunOutput, setDryRunOutput] = useState<string[]>([])
@@ -120,6 +122,21 @@ export function DevicesPage() {
     }
   }, [])
 
+  const loadModels = useCallback(async () => {
+    try {
+      const res = await stationClient.listModels()
+      if (res.ok) {
+        setModels(res.models ?? [])
+        setModelsError('')
+      } else {
+        setModels([])
+        setModelsError(res.error?.message ?? 'model list failed')
+      }
+    } catch (err) {
+      setModelsError(errorText(err))
+    }
+  }, [])
+
   useEffect(() => {
     void (async () => {
       const status = await loadAuth()
@@ -137,9 +154,12 @@ export function DevicesPage() {
         wizardPrefilled.current = true
         setWizard(wizardFromConfig(cfg.value.config))
       }
-      if (status?.configured) await loadDevices()
+      if (status?.configured) {
+        await loadDevices()
+        await loadModels()
+      }
     })()
-  }, [loadAuth, loadDevices])
+  }, [loadAuth, loadDevices, loadModels])
 
   useEffect(() => {
     if (!auth?.configured) return
@@ -357,7 +377,38 @@ export function DevicesPage() {
               </label>
               <label className="block space-y-1">
                 <span className="text-muted-foreground">{t('devices.checkpoint')}</span>
-                <Input {...field('checkpoint')} />
+                <Input list="platform-models" {...field('checkpoint')} />
+                <datalist id="platform-models">
+                  {models.map((model) => (
+                    <option
+                      key={model.id}
+                      value={model.id}
+                      label={`${model.compatible ? t('devices.modelCompatible') : t('devices.modelIncompatible')}${
+                        model.reasons.length ? `: ${model.reasons.join('; ')}` : ''
+                      }`}
+                    />
+                  ))}
+                </datalist>
+                {models.length > 0 && (
+                  <select
+                    className="h-9 w-full rounded-lg border border-border bg-background px-2 text-sm text-foreground"
+                    value={models.some((m) => m.id === wizard.checkpoint) ? wizard.checkpoint : ''}
+                    onChange={(e) => setWizard((prev) => ({ ...prev, checkpoint: e.target.value }))}
+                  >
+                    <option value="">{t('devices.modelSelectPlaceholder')}</option>
+                    {models.map((model) => (
+                      <option
+                        key={model.id}
+                        value={model.id}
+                        title={model.reasons.join('; ')}
+                      >
+                        {model.id} · {model.embodiment ?? '-'} · {model.action_space} ·{' '}
+                        {model.compatible ? t('devices.modelCompatible') : `${t('devices.modelIncompatible')} (${model.reasons.join('; ')})`}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                {modelsError && <span className="block text-[0.65rem] text-[var(--warn)]">{modelsError}</span>}
               </label>
             </div>
             <label className="block space-y-1">

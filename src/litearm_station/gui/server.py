@@ -234,6 +234,13 @@ class AssistantConfirmBody(BaseModel):
     approved: bool = False
 
 
+class PostprocessCalibrateBody(BaseModel):
+    duration_s: float = 3.0
+    apply: bool = False
+    dry_preview: bool = False
+    checkpoint: str | None = None
+
+
 class ExportBody(BaseModel):
     format: str = "jsonl"
     source: str | None = None
@@ -363,6 +370,54 @@ def create_app(
     @app.get("/api/status")
     def status() -> JSONResponse:
         return JSONResponse(_jsonable(service.snapshot()))
+
+    @app.get("/api/models")
+    def models(all: bool = False, refresh: bool = False) -> dict[str, Any]:
+        try:
+            return _jsonable(service.list_models(include_all=all, refresh=refresh))
+        except Exception as exc:  # noqa: BLE001
+            _raise_http(exc)
+            raise
+
+    @app.get("/api/policy/postprocess")
+    def policy_postprocess_get() -> dict[str, Any]:
+        try:
+            return _jsonable(service.postprocess_info())
+        except Exception as exc:  # noqa: BLE001
+            _raise_http(exc)
+            raise
+
+    @app.post("/api/policy/postprocess")
+    def policy_postprocess_update(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        try:
+            return _jsonable(service.update_postprocess(payload))
+        except Exception as exc:  # noqa: BLE001
+            _raise_http(exc)
+            raise
+
+    @app.post("/api/policy/postprocess/calibrate")
+    async def policy_postprocess_calibrate(body: PostprocessCalibrateBody) -> dict[str, Any]:
+        try:
+            return _jsonable(
+                await run_in_threadpool(
+                    service.calibrate_postprocess,
+                    body.duration_s,
+                    apply=body.apply and not body.dry_preview,
+                    dry_preview=body.dry_preview,
+                    checkpoint=body.checkpoint,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            _raise_http(exc)
+            raise
+
+    @app.delete("/api/policy/postprocess/calibration")
+    def policy_postprocess_delete_calibration() -> dict[str, Any]:
+        try:
+            return _jsonable(service.delete_postprocess_calibration())
+        except Exception as exc:  # noqa: BLE001
+            _raise_http(exc)
+            raise
 
     @app.get("/api/devices")
     def devices(limit: int = 100) -> dict[str, Any]:

@@ -168,3 +168,19 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python3 -m unittest discover -s tests -
 python3 -m pytest -q packages                    # 驱动包测试（先装 packages/）
 cd ui && pnpm test
 ```
+
+## VLA 接入扩展（DreamLabs 兼容）
+
+- 模型列表与预检：`litearm models list [--all] [--json]`、`GET /api/models`；`litearm doctor --model <id>` 同时输出契约、后处理与 `trained_inputs` 检查。
+- 策略后处理分层合并：模型默认值 < `station.yaml policy.postprocess` < 设备标定档 `~/.litearm/calibrations/<device_id>.yaml`。
+  CLI：`litearm policy postprocess show|import|set|calibrate|reset`；API：`GET/POST /api/policy/postprocess`、
+  `POST /api/policy/postprocess/calibrate`、`DELETE /api/policy/postprocess/calibration`；GUI 设置页提供后处理面板。
+- 观测窗口与异步预取：`policy.obs_window` / `policy.obs_fps` 每 tick 喂帧；`policy.async_prefetch`（auto/on/off）、
+  `policy.sync_above_ms`、`policy.execution_horizon`、`policy.action_hz` 复用 `dream` 的 Window/Pacer/SeamSmoother；
+  `policy.chunk_timeout_s` 控制同步等待的 starvation 超时。
+- 动作语义：`policy.action_transform` 支持 part 名映射、scale/offset/clip、delta/velocity、夹爪语义。
+- EEF 动作空间：`policy.action_space: eef` 与 `policy.eef`（frame/rotation/absolute/tcp/ik）；客户端通过驱动
+  `pose_ik_solver()` 本地 FK/IK，观测补 `state.*_eef_xyz/rot6`，动作逐行解为关节块；`litearm calibrate tcp` 维护 TCP。
+- 任务感知 state：`perception.providers` + 静态注册表 `litearm_station.perception.STATION_STATE_PROVIDER_REGISTRY`，
+  模型 `required_capabilities` 在 preflight 对照插件 `capabilities()`；打包时用 `EXTRA_PLUGINS="<pkg>"` 按需收集。
+- Prompt 热更新：Live View 修改 prompt 时调用运行中策略的 `set_task()`（`policy.prompt_hot_reload: true`，默认开启）。

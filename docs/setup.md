@@ -137,3 +137,35 @@ Initial values live in the bundle `manifest.json` under `postprocess.station_pos
 > `policy.embodiment_config` contract fallback fields are deprecated (loading emits a
 > `DeprecationWarning`) and will be removed after one release cycle. Runtime contracts come from
 > the platform `GET /api/v1/models` `embodiment_config`; keep local fields only for offline test fixtures.
+
+## VLA adaptation (client side)
+
+- **Model list / preflight**: `litearm models list [--all] [--json]` or `GET /api/models` (cached 30s) reports
+  embodiment/contract compatibility reasons; GUI device wizard offers a model dropdown.
+- **Postprocess layers**: model defaults < `policy.postprocess` in `station.yaml` < device calibration
+  `~/.litearm/calibrations/<device_id>.yaml`. Use `litearm policy postprocess show|import|set|calibrate|reset`
+  (calibration requires `--yes`, writes only with `--apply`), `GET/POST /api/policy/postprocess`,
+  `POST /api/policy/postprocess/calibrate` (`dry_preview=true` previews), `DELETE /api/policy/postprocess/calibration`,
+  or the GUI Settings panel. Calibration passes through controller limits/slew/EMA, rejects offsets above
+  `min(0.2 rad, span/2)` or stddev > 0.02, and aborts on estop without writing.
+- **Observation window / async pacing**: `policy.obs_window` (default 9) and `policy.obs_fps` (default 5) feed every
+  control tick into DreamClient's frame Window. The first chunk of an episode is synchronous; later chunks are
+  prefetched on a worker thread using DreamClient `refill_due()`/`mode`/`get_action(commanded=...)`, with
+  `policy.async_prefetch` (`auto|on|off`), `policy.sync_above_ms`, `policy.execution_horizon`, `policy.action_hz`.
+  Prefetched chunks skip rows consumed during the round trip (`ChunkPlayer.push(..., start_offset=...)`).
+  Timeouts/protocol errors remain `result_unknown=True` -> immediate safe stop.
+- **Action semantics**: `policy.action_transform` maps contract action parts to actuators by name/kind or explicit
+  `actuator(s)`, applies `scale/offset/clip`, `mode: delta|velocity`, and gripper conventions
+  (`closed0_open1`/`normalized`/`raw`, `binarize`, `invert`). Unknown or unmappable parts fail preflight.
+- **EEF action space**: set `policy.action_space: eef` and `policy.eef` (`frame`, `rotation: rot6|rotvec|quat|rpy`,
+  `absolute`, `tcp: {xyz, rpy}`, `ik: {max_joint_delta, on_failure: stop|hold}`). Observations add
+  `state.<prefix>_eef_xyz/rot6` via driver FK; actions are solved row-by-row with the driver's `pose_ik_solver()`
+  (same local IK as `move_pose`). `litearm calibrate tcp` shows/sets/resets the TCP offset.
+- **Prompt hot reload**: Live View prompt changes update the running policy (`set_task`) without stopping when
+  `policy.prompt_hot_reload: true` (default); set false or a model declaring `prompt_immutable` to keep stop/restart.
+- **Perception state plugins**: configure `perception.providers` / `perception.config`; plugins implement
+  `litearm_station.perception.StateProvider` and register in `STATION_STATE_PROVIDER_REGISTRY`. Providers are opened
+  at `StationService.start()` and closed at shutdown; missing `required_capabilities` fail preflight with an install
+  hint. Single-file builds collect optional plugins via `EXTRA_PLUGINS="pkg-a pkg-b"`.
+- **Trained-input warnings**: `dream.trained_inputs.fetch` (when the platform provides it) warns about camera aspect
+  or prompt drift in Start logs and `litearm doctor --model`; absent endpoint is skipped silently.

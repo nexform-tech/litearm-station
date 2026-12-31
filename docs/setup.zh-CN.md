@@ -133,3 +133,26 @@ policy:
 > 废弃说明：`policy.observation_schema` / `policy.action_schema` / `policy.embodiment_config`
 > 作为契约回退字段已标记废弃（加载时输出 `DeprecationWarning`），将在下一个发布周期后移除；
 > 运行期契约以平台 `GET /api/v1/models` 返回的 `embodiment_config` 为准，本地字段仅保留给离线测试 fixture。
+
+## VLA 客户端适配
+
+- 模型列表/预检：`litearm models list [--all] [--json]` 或 `GET /api/models`（30s 缓存，含兼容原因）；设备向导提供模型下拉。
+- 后处理分层：模型默认 < `station.yaml policy.postprocess` < 设备标定档 `~/.litearm/calibrations/<device_id>.yaml`。
+  `litearm policy postprocess show|import|set|calibrate|reset`（标定需 `--yes`，仅 `--apply` 写档）；HTTP
+  `GET/POST /api/policy/postprocess`、`POST /api/policy/postprocess/calibrate`（`dry_preview=true` 仅预览）、
+  `DELETE /api/policy/postprocess/calibration`；GUI 设置页提供面板。标定经正常 controller 管线（限位/slew/EMA），
+  |offset| > min(0.2 rad, span/2) 或 stddev > 0.02 拒绝写入，急停中止且不写档。
+- 观测窗口与异步预取：`policy.obs_window`（默认 9）/`policy.obs_fps`（默认 5）逐 tick 喂入 DreamClient Window；首块同步，
+  后续块由 worker 线程复用 `refill_due()/mode/get_action(commanded=...)` 预取（`async_prefetch`: auto/on/off、
+  `sync_above_ms`、`execution_horizon`、`action_hz`）；预取块安装时跳过 RTT 期间已消耗行（`ChunkPlayer.push start_offset`）。
+  超时/协议错误仍 `result_unknown=True` 立即安全停机。
+- 动作语义：`policy.action_transform` 支持 part 名映射（名称/kind/显式 actuator）、`scale/offset/clip`、
+  `delta/velocity`、夹爪语义（`closed0_open1`/`normalized`/`raw`、`binarize`、`invert`）；无法映射时 preflight 拒绝。
+- EEF：`policy.action_space: eef` + `policy.eef`（frame/rotation/absolute/tcp/ik）；客户端以驱动
+  `pose_ik_solver()` 补 `state.*_eef_xyz/rot6` 并逐行 IK 解为关节块（与 `move_pose` 共用本地 IK，不引入 `dream_ik`）；
+  `litearm calibrate tcp` 查看/设置/重置 TCP。
+- Prompt 热更新：Live View 修改 prompt 调用运行中策略 `set_task`（`policy.prompt_hot_reload` 默认 true），
+  模型声明 `prompt_immutable` 或关闭配置时保持 stop+Start。
+- 感知插件：`perception.providers/config` + `StateProvider` 协议与静态注册表；`StationService.start()` 打开、
+  shutdown 关闭；`required_capabilities` 在 preflight 对照插件能力，缺失时提示安装；打包用 `EXTRA_PLUGINS` 按需收集。
+- `trained_inputs`：平台支持时对相机宽高比/prompt 偏差告警（不拒绝），接口不存在静默跳过；`doctor --model` 同样显示。

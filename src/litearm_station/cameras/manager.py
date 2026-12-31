@@ -144,6 +144,7 @@ class CameraManager:
         if self.camera_hz <= 0:
             self.camera_hz = 10.0
         self.video_max_age_s = float(getattr(policy, "video_max_age_s", 0.3) or 0.3)
+        self.jpeg_quality = int(getattr(policy, "jpeg_quality", DEFAULT_JPEG_QUALITY) or DEFAULT_JPEG_QUALITY)
         self._roles: dict[str, str] = video_role_map(cfg)
         self._lock = threading.RLock()
         self._cameras: dict[str, Any] = {}
@@ -473,7 +474,7 @@ class CameraManager:
             jpeg, rgb, error = self._read_camera(cam, rgb_wanted)
         jpeg_bytes = bytes(jpeg) if jpeg else None
         if jpeg_bytes is None and rgb is not None:
-            jpeg_bytes = _encode_jpeg_rgb(rgb)
+            jpeg_bytes = _encode_jpeg_rgb(rgb, self.jpeg_quality)
         success = jpeg_bytes is not None or rgb is not None
         with self._lock:
             self._last_attempt[name] = now

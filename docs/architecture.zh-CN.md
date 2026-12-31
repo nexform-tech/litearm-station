@@ -45,3 +45,11 @@ GUI daemon、设备注册、心跳与租约管理，并通过官方 `dreamlabs-c
   不使用 entry point，与 `litearm-studio` 的直接 import 风格一致。
 - SDK 以 git submodule 形式钉在 `sdk/` 下，由 `make sdk` 统一安装。
 - 硬件驱动包与核心同仓，但保持独立可分发的包，避免真机部署被迫安装 MuJoCo。
+
+## 客户端 VLA 适配层
+
+协议保持 DreamLabs 不变，可选客户端适配层包括：控制循环每 tick 向 DreamClient `Window` 喂帧
+（`obs_window`/`obs_fps`）；单 worker 线程复用 `Pacer`（`refill_due`/`mode`/`commanded`）异步预取，`ChunkPlayer`
+按安装偏移跳过已消耗行；`ActionTransform` 处理 part 映射与动作语义；`EefToJointMap`/`EefStateProvider` 通过驱动
+`pose_ik_solver()` 完成本地 FK/IK；`perception.StateProvider` 插件提供任务状态；`policy.postprocess` 按模型默认 <
+`station.yaml` < 设备标定档分层合并。网络推理不持命令锁，急停仍走无锁路径并使在途/缓存回复失效。

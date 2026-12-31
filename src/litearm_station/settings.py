@@ -108,9 +108,14 @@ class Settings:
     data_url: str = DEFAULT_URL
     api_key: str = ""
     checkpoint: str = DEFAULT_CHECKPOINT
-    action_hz: float = 50.0
-    execution_horizon: int = 1
+    action_hz: float = 20.0
+    execution_horizon: int = 30
     timeout_ms: int = 2000
+    obs_window: int = 9
+    obs_fps: float = 5.0
+    async_prefetch: str = "auto"
+    sync_above_ms: float = 700.0
+    jpeg_quality: int = 80
     strict: bool = True
     retries: int = 0
     retry_backoff_s: float = 0.01

@@ -20,6 +20,12 @@ PY="${PYTHON:-python3}"
   -e "$ROOT/packages/litearm-driver-litearm[real,ik]" \
   "$ROOT/sdk/litearm-python" "$ROOT/sdk/litegrip-python"
 
+# Optional on-demand perception plugins, e.g. EXTRA_PLUGINS="litearm-observer-ball".
+EXTRA_ARGS=()
+for plugin in ${EXTRA_PLUGINS:-}; do
+  EXTRA_ARGS+=(--collect-all "${plugin}")
+done
+
 # 2) Build the single-file executable.
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -50,6 +56,7 @@ trap 'rm -rf "$WORK"' EXIT
   --copy-metadata sse-starlette \
   --copy-metadata openai \
   --copy-metadata openai-agents \
+  ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
   "$ROOT/scripts/pyinstaller_entry.py"
 
 mkdir -p "$OUT"

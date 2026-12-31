@@ -26,19 +26,31 @@ from ..config import (
     Credentials,
     StationConfig,
     apply_credentials_to_env,
+    calibration_digest,
     capabilities,
     config_from_dict,
     config_to_dict,
+    delete_calibration,
+    load_calibration,
+    postprocess_in_station_enabled,
     resolve_driver_plugin,
+    resolve_postprocess,
+    save_calibration,
     save_credentials,
     save_station_config,
+    validate_postprocess_config,
     validate_station_config,
 )
-from ..contract import ContractResolver, PreflightResult, ready_vector
+from ..contract import ContractResolver, PreflightResult, compatible_embodiment, ready_vector
 from ..discovery import discover_cameras, discover_serial_ports
 from ..drivers import create_driver
 from ..platform_client import PlatformApiError, PlatformClient, PlatformUnavailable
-from ..policy_client import PolicyStats
+from ..policy_client import (
+    PolicyStats,
+    fetch_contract_extras,
+    fetch_trained_inputs,
+    trained_input_warnings,
+)
 from ..station.controller import ControlConfig, StationController, StationState
 from ..station.kinematics import PoseIKError
 from ..station.state import StateResolver
@@ -64,17 +76,34 @@ CHECKPOINT_MAX_CHARS = 128
 # -- shared helpers (also re-exported by station.runner) --------------------------
 
 
-def control_config(cfg: StationConfig, arm_cfg: Any = None, joint_count: int = 7) -> ControlConfig:
-    """Generic control-loop timing/safety config."""
-    from ..config import postprocess_in_station_enabled
-
-    post = cfg.policy.postprocess if postprocess_in_station_enabled() else None
+def control_config(
+    cfg: StationConfig,
+    arm_cfg: Any = None,
+    joint_count: int = 7,
+    *,
+    actuators: list[str] | tuple[str, ...] | None = None,
+    limits: list[list[float]] | None = None,
+    checkpoint: str | None = None,
+    model_defaults: Mapping[str, Any] | None = None,
+) -> ControlConfig:
+    """Generic control-loop timing/safety config with layered postprocess."""
+    resolved = resolve_postprocess(
+        cfg,
+        actuators=actuators,
+        limits=limits,
+        checkpoint=checkpoint,
+        model_defaults=model_defaults,
+    )
+    if resolved["errors"]:
+        raise ConfigError("; ".join(resolved["errors"]))
+    post = resolved["effective"] if postprocess_in_station_enabled() else {}
     post = post if isinstance(post, Mapping) else {}
     window = post.get("window") if isinstance(post.get("window"), Mapping) else {}
     ready = window.get("ready") if window else None
     span = window.get("span") if window else None
     ema_alpha = float(post.get("ema_alpha", getattr(cfg.station, "control_ema_alpha", 1.0)))
     offset = post.get("level_offset") or ()
+    _ = arm_cfg, joint_count
     return ControlConfig(
         control_hz=cfg.station.control_hz,
         max_speed=cfg.station.max_speed,
@@ -104,6 +133,7 @@ def create_policy(
     actuation_spec: Any = None,
     action_width: int | None = None,
     camera_manager: Any = None,
+    driver: Any = None,
 ):
     """Open the configured policy backend for ``selection`` (default: configured checkpoint)."""
     backend = cfg.policy.backend
@@ -112,13 +142,44 @@ def create_policy(
         selected = PolicySelection(checkpoint=cfg.policy.checkpoint, action_space=None)
     else:
         selected = selected.normalized(cfg.policy.checkpoint)
+    if selected.action_space is None and getattr(cfg.policy, "action_space", "joint") != "joint":
+        selected = PolicySelection(
+            checkpoint=selected.checkpoint, action_space=cfg.policy.action_space
+        )
     if selected.action_space is not None and selected.action_space not in ACTION_SPACES:
         raise PolicyCompatibilityError(
             f"invalid action_space {selected.action_space!r}: expected one of {ACTION_SPACES}"
         )
     if backend == "platform":
+        active_registry = registry or default_policy_registry()
+        if selected.effective_action_space == "eef" and driver is not None:
+            if active_registry._eef_mapper_for(cfg.robot.embodiment) is None:
+                get_solver = getattr(driver, "pose_ik_solver", None)
+                solver = None
+                if callable(get_solver):
+                    try:
+                        solver = get_solver()
+                    except Exception:  # noqa: BLE001
+                        solver = None
+                if solver is not None:
+                    from ..station.eef import EefToJointMap
+
+                    spec = actuation_spec
+                    if spec is None and hasattr(driver, "actuation_spec"):
+                        spec = driver.actuation_spec()
+                    mapper = EefToJointMap(
+                        solver,
+                        tuple(spec or ()),
+                        eef_cfg=getattr(cfg.policy, "eef", None),
+                        ready=ready,
+                    )
+                    active_registry = PolicyRegistry(
+                        list(getattr(active_registry, "_adapters", [])),
+                        dict(getattr(active_registry, "_eef_mappers", {})),
+                    )
+                    active_registry.register_eef_mapper(cfg.robot.embodiment, mapper)
         return open_policy_from_registry(
-            registry or default_policy_registry(),
+            active_registry,
             selected,
             cfg=cfg,
             creds=creds,
@@ -397,6 +458,9 @@ class StationService:
         self._platform_disconnect_reason = ""
         self._last_caps_arm_state = ""
         self._probe_drv: Any = None
+        self._state_providers: list[Any] = []
+        self._models_cache: tuple[float, dict[str, Any]] | None = None
+        self._policy_postprocess: dict[str, Any] | None = None
 
     def _arm_status(self, driver: Any = None) -> dict[str, Any]:
         drv = self._drv if driver is None else driver
@@ -503,6 +567,8 @@ class StationService:
         if state is not None:
             try:
                 caps["observation_parts"] = state.available_parts()
+                if hasattr(state, "capabilities"):
+                    caps["state_capabilities"] = state.capabilities()
             except Exception:  # noqa: BLE001
                 pass
         manager = self._camera_manager
@@ -591,10 +657,34 @@ class StationService:
                 drv, actuation, arm.home, gripper_home=getattr(arm, "gripper_home", None)
             )
             joint_count = sum(1 for a in actuation if getattr(a, "kind", "joint") == "joint")
-            state_resolver = StateResolver(drv, actuation=actuation)
+            state_resolver = StateResolver(
+                drv, actuation=actuation, providers=self._state_providers
+            )
             for warning in state_resolver.load_warnings:
                 self._log("warn", warning)
-            ctrl_cfg = control_config(self.cfg, arm_cfg, joint_count)
+            actuator_names = [str(getattr(a, "name", f"actuator{i}")) for i, a in enumerate(actuation)]
+            limits = [[float(a.lower), float(a.upper)] for a in actuation]
+            ctrl_cfg = control_config(
+                self.cfg,
+                arm_cfg,
+                joint_count,
+                actuators=actuator_names,
+                limits=limits,
+                checkpoint=self.cfg.policy.checkpoint,
+            )
+            self._policy_postprocess = resolve_postprocess(
+                self.cfg,
+                actuators=actuator_names,
+                limits=limits,
+                checkpoint=self.cfg.policy.checkpoint,
+            )
+            self._log(
+                "info",
+                f"postprocess effective={self._policy_postprocess['effective']} "
+                f"sources={self._policy_postprocess['sources']}",
+            )
+            for warning in self._policy_postprocess["warnings"]:
+                self._log("warn", f"postprocess: {warning}")
             embodiment = (self.cfg.robot.embodiment or "").strip()
             if not embodiment and hasattr(drv, "describe"):
                 try:
@@ -694,6 +784,14 @@ class StationService:
             )
 
         camera_manager = CameraManager(self.cfg, driver=None, background=True)
+        try:
+            from ..perception import load_state_providers
+
+            state_providers = load_state_providers(self.cfg)
+        except Exception as exc:  # noqa: BLE001
+            lock.release()
+            camera_manager.close()
+            raise RunnerError(f"perception provider load failed: {exc}") from exc
         # Fake driver and dry-run stay eager (no hardware side effects); real hardware
         # drivers are opened lazily on the first start command.
         eager = self.dry_run or resolve_driver_plugin(self.cfg.driver) == "fake"
@@ -716,6 +814,8 @@ class StationService:
                 self._platform_disconnect_reason = ""
                 self._last_caps_arm_state = ""
                 self._contract_warnings = []
+                self._state_providers = state_providers
+                self._policy_postprocess = None
                 self._drv = None
                 self._controller = None
                 self._ctrl_cfg = None
@@ -782,6 +882,13 @@ class StationService:
             self._start_live()
             return self
         except BaseException:
+            try:
+                from ..perception import close_state_providers
+
+                close_state_providers(locals().get("state_providers", []))
+                self._state_providers = []
+            except Exception:  # noqa: BLE001
+                pass
             try:
                 camera_manager.close()
             except Exception:  # noqa: BLE001
@@ -860,6 +967,9 @@ class StationService:
                     camera_manager=self._camera_manager,
                     log=lambda level, msg: self._log(level, msg, category=self.log_category),
                     lease_guard=self._remote_control_allowed,
+                    prompt_handler=(
+                        self._live_prompt if self.cfg.policy.prompt_hot_reload else None
+                    ),
                 )
             bridge.start()
             self.live = bridge
@@ -949,6 +1059,13 @@ class StationService:
                 except Exception as exc:  # noqa: BLE001
                     self._log("warn", f"driver close warning: {exc}")
             close_policy(policy)
+            try:
+                from ..perception import close_state_providers
+
+                close_state_providers(self._state_providers)
+            except Exception:  # noqa: BLE001
+                pass
+            self._state_providers = []
             if lock is not None:
                 try:
                     lock.release()
@@ -972,6 +1089,7 @@ class StationService:
             self._arm_error = ""
             self._platform_disconnect_reason = ""
             self._last_caps_arm_state = ""
+            self._policy_postprocess = None
             return result
 
     def restart(self, *, autostart: bool = False) -> "StationService":
@@ -1529,6 +1647,808 @@ class StationService:
         )
         return info
 
+    # -- postprocess tooling / model list -------------------------------------------
+
+    def _device_id(self) -> str:
+        return (self.cfg.robot.id or self.cfg.robot.serial or "local").strip() or "local"
+
+    def _live_prompt(self, prompt: str) -> bool:
+        """Hot-updates the running policy's prompt; False keeps the legacy stop behaviour."""
+        if not self.cfg.policy.prompt_hot_reload:
+            return False
+        policy = self._policy
+        if policy is None:
+            return False
+        config = getattr(policy, "embodiment_config", None)
+        if isinstance(config, Mapping) and (
+            config.get("prompt_immutable") is True or config.get("prompt_fixed") is True
+        ):
+            return False
+        set_task = getattr(policy, "set_task", None)
+        if not callable(set_task):
+            return False
+        try:
+            set_task(prompt)
+        except Exception as exc:  # noqa: BLE001
+            self._log("warn", f"prompt update failed: {exc}")
+            return False
+        self._log("info", f"prompt updated: {str(prompt or '')[:80]}")
+        return True
+
+    def _actuator_info(self) -> tuple[list[str], list[list[float]] | None]:
+        controller = self._controller
+        if controller is not None:
+            names = [str(getattr(a, "name", f"actuator{i}")) for i, a in enumerate(controller.actuation)]
+            limits = [[float(controller.limits[i, 0]), float(controller.limits[i, 1])] for i in range(controller.actuator_count)]
+            return names, limits
+        if self._actuation:
+            names = [str(getattr(a, "name", f"actuator{i}")) for i, a in enumerate(self._actuation)]
+            limits = [[float(a.lower), float(a.upper)] for a in self._actuation]
+            return names, limits
+        drv = self._probe_drv
+        owned = False
+        if drv is None:
+            try:
+                drv = self._driver_override or create_driver(self.cfg, read_only=True)
+                owned = self._driver_override is None
+                self._probe_drv = drv
+            except Exception:  # noqa: BLE001
+                drv = None
+        specs = ()
+        if drv is not None:
+            try:
+                specs = tuple(drv.actuation_spec())
+            except Exception:  # noqa: BLE001
+                specs = ()
+        _ = owned
+        if specs:
+            return (
+                [str(getattr(a, "name", f"actuator{i}")) for i, a in enumerate(specs)],
+                [[float(a.lower), float(a.upper)] for a in specs],
+            )
+        return [], None
+
+    def _model_postprocess_defaults(self, checkpoint: str | None) -> dict[str, Any] | None:
+        policy = self._policy
+        if policy is not None and getattr(policy, "model_postprocess", None):
+            return dict(policy.model_postprocess)
+        if not checkpoint or not self.creds.api_key:
+            return None
+        try:
+            settings = policy_settings(self.cfg, self.creds)
+            extras = fetch_contract_extras(settings, checkpoint)
+        except Exception:  # noqa: BLE001
+            return None
+        post = extras.get("postprocess") if isinstance(extras, Mapping) else None
+        return dict(post) if isinstance(post, Mapping) else None
+
+    def _postprocess_summary(self) -> dict[str, Any]:
+        resolved = self._policy_postprocess
+        if resolved is None:
+            names, limits = self._actuator_info()
+            try:
+                resolved = resolve_postprocess(
+                    self.cfg,
+                    actuators=names or None,
+                    limits=limits,
+                    checkpoint=self.cfg.policy.checkpoint,
+                    model_defaults=getattr(self._policy, "model_postprocess", None),
+                    device_id=self._device_id(),
+                )
+            except Exception:  # noqa: BLE001
+                resolved = {"effective": {}, "sources": {}, "warnings": [], "errors": [], "calibrated_at": None}
+        sources = dict(resolved.get("sources", {}))
+        return {
+            "effective": resolved.get("effective", {}),
+            "sources": sources,
+            "source": sources,
+            "calibrated_at": resolved.get("calibrated_at"),
+            "calibration_valid": resolved.get("calibration_valid", False),
+            "warnings": list(resolved.get("warnings", [])),
+            "errors": list(resolved.get("errors", [])),
+        }
+
+    def postprocess_info(self, *, checkpoint: str | None = None) -> dict[str, Any]:
+        names, limits = self._actuator_info()
+        cp = checkpoint or (
+            self._policy_selection.checkpoint
+            if self._policy_selection is not None and self._policy_selection.checkpoint
+            else self.cfg.policy.checkpoint
+        )
+        model_defaults = self._model_postprocess_defaults(cp)
+        resolved = resolve_postprocess(
+            self.cfg,
+            actuators=names or None,
+            limits=limits,
+            checkpoint=cp,
+            model_defaults=model_defaults,
+            device_id=self._device_id(),
+        )
+        actuators = []
+        for i, name in enumerate(names):
+            spec = self._actuation[i] if i < len(self._actuation) else None
+            actuators.append(
+                {
+                    "name": name,
+                    "kind": str(getattr(spec, "kind", "joint")) if spec is not None else "joint",
+                    "limits": limits[i] if limits and i < len(limits) else None,
+                }
+            )
+        calibration = resolved.get("calibration") or {}
+        return {
+            "ok": not resolved["errors"],
+            "checkpoint": cp,
+            "device_id": self._device_id(),
+            "effective": resolved["effective"],
+            "sources": resolved["sources"],
+            "model_defaults": resolved["model_defaults"],
+            "station": resolved["station"],
+            "calibration": {
+                "present": bool(calibration),
+                "valid": bool(resolved["calibration_valid"]),
+                "invalid_reason": resolved.get("calibration_invalid_reason", ""),
+                "level_offset": calibration.get("level_offset") if calibration else None,
+                "calibrated_at": calibration.get("calibrated_at") if calibration else None,
+                "checkpoint": calibration.get("checkpoint") if calibration else None,
+                "stddev": calibration.get("stddev") if calibration else None,
+                "actuators": calibration.get("actuators") if calibration else None,
+            },
+            "calibrated_at": resolved.get("calibrated_at"),
+            "warnings": resolved["warnings"],
+            "errors": resolved["errors"],
+            "actuators": actuators,
+            "state": self.state_value,
+            "dry_run": self.dry_run,
+        }
+
+    def update_postprocess(self, payload: Mapping[str, Any] | None) -> dict[str, Any]:
+        controller = self._controller
+        if controller is not None and controller.state in (
+            StationState.RUNNING,
+            StationState.ERROR,
+            StationState.SWITCHING,
+            StationState.STOPPING,
+        ):
+            raise RunnerError(
+                f"controller is {controller.state.value}; stop before changing policy postprocess"
+            )
+        if isinstance(payload, Mapping) and "postprocess" in payload:
+            post = payload.get("postprocess")
+        else:
+            post = payload
+        if post is not None and not isinstance(post, Mapping):
+            raise ConfigError("postprocess payload must be a mapping or null")
+        if post is None:
+            post_dict = None
+        else:
+            existing = (
+                dict(self.cfg.policy.postprocess)
+                if isinstance(self.cfg.policy.postprocess, Mapping)
+                else {}
+            )
+            post_dict = _deep_merge(existing, dict(post)) if existing else copy.deepcopy(dict(post))
+        validate_postprocess_config(post_dict)
+        names, _limits = self._actuator_info()
+        if post_dict is not None and names:
+            window = post_dict.get("window")
+            if isinstance(window, Mapping):
+                width = len(window.get("ready") or [])
+                if width != len(names):
+                    raise ConfigError(
+                        f"postprocess window width {width} does not match actuator count {len(names)}"
+                    )
+            offset = post_dict.get("level_offset")
+            if isinstance(offset, (list, tuple)) and len(offset) != len(names):
+                raise ConfigError(
+                    f"postprocess level_offset length {len(offset)} does not match actuator count {len(names)}"
+                )
+        new_cfg = copy.deepcopy(self.cfg)
+        new_cfg.policy.postprocess = post_dict
+        validate_station_config(new_cfg)
+        if self.cfg_path is not None:
+            save_station_config(new_cfg, self.cfg_path)
+        self.cfg = new_cfg
+        if controller is not None:
+            ctrl_cfg = control_config(
+                self.cfg,
+                actuators=names or None,
+                limits=_limits,
+                checkpoint=self.cfg.policy.checkpoint,
+                model_defaults=getattr(self._policy, "model_postprocess", None),
+            )
+            controller.postprocess_ready = (
+                np.asarray(ctrl_cfg.postprocess_ready, dtype=np.float64)
+                if ctrl_cfg.postprocess_ready is not None
+                else None
+            )
+            controller.postprocess_span = (
+                np.asarray(ctrl_cfg.postprocess_span, dtype=np.float64)
+                if ctrl_cfg.postprocess_span is not None
+                else None
+            )
+            controller.postprocess_max_speed = ctrl_cfg.postprocess_max_speed
+            controller.postprocess_level_offset = np.asarray(
+                ctrl_cfg.postprocess_level_offset, dtype=np.float64
+            )
+        self._policy_postprocess = resolve_postprocess(
+            self.cfg,
+            actuators=names or None,
+            limits=_limits,
+            checkpoint=self.cfg.policy.checkpoint,
+            model_defaults=getattr(self._policy, "model_postprocess", None),
+            device_id=self._device_id(),
+        )
+        self._log("info", "policy postprocess updated")
+        return self.postprocess_info()
+
+    def import_postprocess_defaults(self, checkpoint: str | None = None, *, write: bool = False) -> dict[str, Any]:
+        cp = checkpoint or self.cfg.policy.checkpoint
+        defaults = self._model_postprocess_defaults(cp)
+        if not defaults:
+            return {
+                "ok": False,
+                "error": f"model {cp!r} declares no postprocess defaults",
+                "model_defaults": None,
+                "checkpoint": cp,
+            }
+        if write:
+            info = self.update_postprocess(defaults)
+            return {"ok": True, "written": True, "model_defaults": defaults, "postprocess": info}
+        return {"ok": True, "written": False, "model_defaults": defaults, "checkpoint": cp}
+
+    def delete_postprocess_calibration(self) -> dict[str, Any]:
+        removed = delete_calibration(self._device_id())
+        self._policy_postprocess = None
+        self._log("info", f"postprocess calibration removed device={self._device_id()} removed={removed}")
+        return {
+            "ok": True,
+            "deleted": bool(removed),
+            "device_id": self._device_id(),
+            "postprocess": self.postprocess_info(),
+        }
+
+    def calibrate_postprocess(
+        self,
+        duration_s: float = 3.0,
+        *,
+        apply: bool = False,
+        dry_preview: bool = False,
+        checkpoint: str | None = None,
+    ) -> dict[str, Any]:
+        duration_s = float(duration_s)
+        if self.dry_run:
+            return {"ok": False, "error": "dry-run: postprocess calibration is disabled", "aborted": False}
+        if duration_s <= 0 or duration_s > 60:
+            return {"ok": False, "error": "duration_s must be in (0, 60]", "aborted": False}
+        with self._cmd_lock:
+            if self._controller is None:
+                guard = self._start_guard_message()
+                if guard is not None:
+                    return {"ok": False, "error": guard, "aborted": False}
+                try:
+                    self._open_driver_and_controller()
+                except Exception as exc:  # noqa: BLE001
+                    return {"ok": False, "error": str(exc), "aborted": False}
+            controller = self._controller
+            driver = self._drv
+            if controller is None or driver is None:
+                return {"ok": False, "error": "controller not ready", "aborted": False}
+            if controller.state not in (StationState.IDLE, StationState.SAFE_STOP):
+                return {
+                    "ok": False,
+                    "error": f"controller is {controller.state.value}; stop before calibration",
+                    "aborted": False,
+                }
+            names = [
+                str(getattr(a, "name", f"actuator{i}"))
+                for i, a in enumerate(controller.actuation)
+            ]
+            limits = [
+                [float(controller.limits[i, 0]), float(controller.limits[i, 1])]
+                for i in range(controller.actuator_count)
+            ]
+            cp = (
+                checkpoint
+                or (
+                    self._policy_selection.checkpoint
+                    if self._policy_selection is not None and self._policy_selection.checkpoint
+                    else None
+                )
+                or self.cfg.policy.checkpoint
+            )
+            resolved = resolve_postprocess(
+                self.cfg,
+                actuators=names,
+                limits=limits,
+                checkpoint=cp,
+                model_defaults=getattr(self._policy, "model_postprocess", None),
+                device_id=self._device_id(),
+            )
+            if resolved["errors"]:
+                return {"ok": False, "error": "; ".join(resolved["errors"]), "aborted": False}
+            effective = resolved["effective"]
+            window = effective.get("window") if isinstance(effective.get("window"), Mapping) else {}
+            if not window or window.get("ready") is None or window.get("span") is None:
+                return {
+                    "ok": False,
+                    "error": "policy.postprocess.window is not configured",
+                    "aborted": False,
+                }
+            dim = controller.actuator_count
+            ready_arr = np.asarray(window["ready"], dtype=np.float64)
+            span_arr = np.asarray(window["span"], dtype=np.float64)
+            if ready_arr.shape != (dim,) or span_arr.shape != (dim,):
+                return {"ok": False, "error": "postprocess window width mismatch", "aborted": False}
+            original_offset = controller.postprocess_level_offset.copy()
+            previous = (
+                [float(v) for v in original_offset]
+                if original_offset.size
+                else [float(v) for v in (effective.get("level_offset") or [0.0] * dim)]
+            )
+            original_state = controller.state
+            original_reason = controller.reason
+            saved = {
+                "target": controller.target.copy(),
+                "hold_target": controller.hold_target.copy(),
+                "filtered": controller._filtered_target.copy(),
+                "slew_state": getattr(controller, "_slew_state", controller.target).copy(),
+                "feedback": controller.last_action_feedback.copy(),
+                "last_action": controller.last_contract_action.copy(),
+                "last_tick": controller.last_tick,
+                "last_command": controller.last_command,
+            }
+            start_gen = controller._estop_generation
+            controller.postprocess_level_offset = np.zeros(dim, dtype=np.float64)
+            controller.chunk_player.reset()
+            controller._filtered_target = controller.ready.copy()
+            if hasattr(controller, "_slew_state"):
+                controller._slew_state = controller.ready.copy()
+            controller.target = controller.ready.copy()
+            samples: list[np.ndarray] = []
+            commands: list[np.ndarray] = []
+            aborted = ""
+            try:
+                vel = min(float(controller.cfg.home_speed), float(controller.cfg.max_speed))
+                ramp = getattr(driver, "ramp_to_actuation", None)
+                if callable(ramp):
+                    ramp(controller.ready, max_vel=vel)
+                else:  # pragma: no cover - legacy joint-only driver
+                    driver.ramp_to(controller.ready[: controller.joint_count], max_vel=vel)
+                if controller._estop_generation != start_gen or controller.state != original_state:
+                    aborted = "interrupted during ramp (estop or state change)"
+                if not aborted:
+                    period = 1.0 / max(float(controller.cfg.control_hz), 1.0)
+                    started = time.monotonic()
+                    next_t = started
+                    while time.monotonic() - started < duration_s:
+                        if controller._estop_generation != start_gen or controller.state != original_state:
+                            aborted = "aborted by emergency stop/state change"
+                            break
+                        fault = getattr(driver, "fault_reason", None)
+                        if fault:
+                            aborted = f"driver fault: {fault}"
+                            break
+                        now = time.monotonic()
+                        controller._apply_contract_action(
+                            np.zeros(dim, dtype=np.float64), speed_scale=1.0, now=now
+                        )
+                        tick = getattr(driver, "tick", None)
+                        if callable(tick):
+                            try:
+                                tick()
+                            except Exception:  # noqa: BLE001
+                                pass
+                        if controller._estop_generation != start_gen or controller.state != original_state:
+                            aborted = "aborted by emergency stop/state change"
+                            break
+                        if hasattr(driver, "read_actuation"):
+                            _, pos, _ = driver.read_actuation()
+                        else:  # pragma: no cover
+                            _, pos, _ = driver.state()
+                        pos_arr = np.asarray(pos, dtype=np.float64).reshape(-1)
+                        if pos_arr.shape != (dim,):
+                            raise RuntimeError(f"driver state width {pos_arr.size} != {dim}")
+                        samples.append(pos_arr.copy())
+                        commands.append(controller.target.copy())
+                        next_t += period
+                        delay = next_t - time.monotonic()
+                        if delay > 0:
+                            time.sleep(min(delay, period))
+            except Exception as exc:  # noqa: BLE001
+                aborted = f"calibration error: {exc}"
+            controller.postprocess_level_offset = original_offset
+            if aborted:
+                self._restore_calibration_runtime(
+                    controller, saved, original_state, original_reason, interrupted=True
+                )
+                self._log("warn", f"postprocess calibration aborted: {aborted}")
+                return {
+                    "ok": False,
+                    "error": aborted,
+                    "aborted": True,
+                    "level_offset": [],
+                    "stddev": [],
+                    "duration_s": duration_s,
+                    "samples": len(samples),
+                    "previous": previous,
+                    "checkpoint": cp,
+                    "applied": False,
+                }
+            if not samples:
+                self._restore_calibration_runtime(
+                    controller, saved, original_state, original_reason, interrupted=False
+                )
+                return {
+                    "ok": False,
+                    "error": "no samples collected",
+                    "aborted": False,
+                    "level_offset": [],
+                    "stddev": [],
+                    "duration_s": duration_s,
+                    "samples": 0,
+                    "previous": previous,
+                    "checkpoint": cp,
+                    "applied": False,
+                }
+            count = len(samples)
+            start = int(count * 0.3) if count >= 3 else 0
+            if start >= count:
+                start = count - 1
+            measured = np.vstack(samples[start:])
+            commanded = np.vstack(commands[start:])
+            diff = measured - commanded
+            mean = diff.mean(axis=0)
+            std = diff.std(axis=0, ddof=1) if len(diff) > 1 else np.zeros(dim, dtype=np.float64)
+            guard_errors: list[str] = []
+            for i in range(dim):
+                limit_offset = min(0.2, float(span_arr[i]) / 2.0)
+                if abs(float(mean[i])) > limit_offset + 1e-12:
+                    guard_errors.append(
+                        f"{names[i]}: |level_offset| {abs(float(mean[i])):.4f} exceeds guard {limit_offset:.4f}"
+                    )
+                if float(std[i]) > 0.02 + 1e-12:
+                    guard_errors.append(
+                        f"{names[i]}: stddev {float(std[i]):.4f} exceeds threshold 0.0200"
+                    )
+            result: dict[str, Any] = {
+                "ok": not guard_errors,
+                "level_offset": [float(v) for v in mean],
+                "stddev": [float(v) for v in std],
+                "duration_s": duration_s,
+                "samples": int(len(diff)),
+                "previous": previous,
+                "checkpoint": cp,
+                "applied": False,
+                "dry_preview": bool(dry_preview),
+            }
+            if guard_errors:
+                result["error"] = "; ".join(guard_errors)
+                self._log("warn", f"postprocess calibration rejected: {result['error']}")
+            elif apply and not dry_preview:
+                calibration = {
+                    "checkpoint": cp,
+                    "actuators": names,
+                    "level_offset": result["level_offset"],
+                    "ready_span_digest": calibration_digest(
+                        names, ready_arr.tolist(), span_arr.tolist()
+                    ),
+                    "calibrated_at": _utc_iso(time.time()),
+                    "stddev": result["stddev"],
+                    "notes": f"calibrated duration_s={duration_s} samples={len(diff)}",
+                }
+                save_calibration(self._device_id(), calibration)
+                controller.postprocess_level_offset = mean.copy()
+                self._policy_postprocess = resolve_postprocess(
+                    self.cfg,
+                    actuators=names,
+                    limits=limits,
+                    checkpoint=cp,
+                    model_defaults=getattr(self._policy, "model_postprocess", None),
+                    device_id=self._device_id(),
+                )
+                result["applied"] = True
+                result["calibrated_at"] = calibration["calibrated_at"]
+                self._log(
+                    "info",
+                    f"postprocess calibration saved device={self._device_id()} "
+                    f"level_offset={[round(float(v), 6) for v in mean]} "
+                    f"stddev={[round(float(v), 6) for v in std]}",
+                )
+            else:
+                self._log(
+                    "info",
+                    f"postprocess calibration preview level_offset="
+                    f"{[round(float(v), 6) for v in mean]} "
+                    f"stddev={[round(float(v), 6) for v in std]}",
+                )
+            if not result["ok"] or not (apply and not dry_preview):
+                # Restore runtime targets; keep any currently applied calibration offset.
+                if apply and not dry_preview:
+                    pass
+                else:
+                    pass
+            self._restore_calibration_runtime(
+                controller, saved, original_state, original_reason, interrupted=False
+            )
+            return result
+
+    @staticmethod
+    def _restore_calibration_runtime(
+        controller: StationController,
+        saved: Mapping[str, Any],
+        original_state: StationState,
+        original_reason: str,
+        *,
+        interrupted: bool,
+    ) -> None:
+        if interrupted:
+            # Emergency stop/state change already put the controller in a safe state; do not
+            # overwrite that state or drive motors.
+            return
+        del saved
+        controller.target = controller.ready.copy()
+        controller.hold_target = controller.ready.copy()
+        controller._filtered_target = controller.ready.copy()
+        if hasattr(controller, "_slew_state"):
+            controller._slew_state = controller.ready.copy()
+        controller.last_action_feedback = controller.ready.copy()
+        controller.last_contract_action[:] = 0.0
+        now = time.monotonic()
+        controller.last_tick = now
+        controller.last_command = now
+        controller.chunk_player.reset()
+        controller.state = original_state
+        controller.reason = original_reason
+
+    def _list_dream_models(self):
+        from ..settings import ensure_dream_importable
+
+        settings = policy_settings(self.cfg, self.creds)
+        ensure_dream_importable()
+        settings.apply_environment()
+        import importlib
+
+        try:
+            dream = importlib.import_module("dream")
+        except ImportError as exc:
+            raise RunnerError(f"dreamlabs-client is not installed: {exc}") from exc
+        models_mod = getattr(dream, "models", None)
+        if models_mod is None:
+            try:
+                models_mod = importlib.import_module("dream.models")
+            except Exception:  # noqa: BLE001
+                models_mod = None
+        if models_mod is not None and callable(getattr(models_mod, "list_models", None)):
+            return models_mod.list_models(api_key=settings.api_key)
+        client = dream.DreamClient(api_key=settings.api_key)
+        try:
+            return client.get_models()
+        finally:
+            close = getattr(client, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def _models_failure(self, exc: Exception) -> dict[str, Any]:
+        current = (
+            self._policy_selection.checkpoint
+            if self._policy_selection is not None and self._policy_selection.checkpoint
+            else self._default_checkpoint() or ""
+        )
+        kind = type(exc).__name__
+        status = getattr(exc, "status", None)
+        code = getattr(exc, "code", None)
+        message = str(exc)
+        lowered = f"{kind} {message}".lower()
+        if "auth" in lowered or "forbidden" in lowered or "key" in lowered and "unknown" in lowered:
+            err_type = "auth"
+        elif "timeout" in lowered or "connect" in lowered or "unreach" in lowered or "transport" in lowered:
+            err_type = "unreachable"
+        else:
+            err_type = "platform_error"
+        return {
+            "ok": False,
+            "models": [],
+            "current": current,
+            "error": {"type": err_type, "exception": kind, "status": status, "code": code, "message": message},
+        }
+
+    def list_models(
+        self, *, include_all: bool = False, refresh: bool = False
+    ) -> dict[str, Any]:
+        current = (
+            self._policy_selection.checkpoint
+            if self._policy_selection is not None and self._policy_selection.checkpoint
+            else self._default_checkpoint() or ""
+        )
+        if not self.creds.api_key:
+            return {
+                "ok": False,
+                "models": [],
+                "current": current,
+                "error": {"type": "auth", "exception": "CredentialsMissing", "status": None, "code": None, "message": "API key is missing; log in first"},
+            }
+        now = time.monotonic()
+        entries: list[dict[str, Any]] | None = None
+        if not refresh and self._models_cache is not None:
+            ts, cached = self._models_cache
+            if now - ts < 30.0:
+                entries = copy.deepcopy(cached.get("entries") or [])
+        if entries is None:
+            try:
+                records = self._list_dream_models()
+            except Exception as exc:  # noqa: BLE001
+                return self._models_failure(exc)
+            entries = self._score_models(records)
+            self._models_cache = (now, {"entries": copy.deepcopy(entries)})
+        models: list[dict[str, Any]] = []
+        for entry in entries:
+            item = dict(entry)
+            item["current"] = bool(item.get("id") == current)
+            included = bool(item.pop("_included", True))
+            if include_all or included:
+                models.append(item)
+        return {"ok": True, "models": models, "current": current, "error": None}
+
+    def _score_models(self, records: Any) -> list[dict[str, Any]]:
+        try:
+            drv = self._controller.driver if self._controller is not None else None
+        except Exception:  # noqa: BLE001
+            drv = None
+        owned_driver = False
+        if drv is None:
+            try:
+                drv = self._driver_override or self._probe_drv or create_driver(self.cfg, read_only=True)
+                if self._driver_override is None and self._probe_drv is None:
+                    owned_driver = True
+                    self._probe_drv = drv
+            except Exception:  # noqa: BLE001
+                drv = None
+        actuation: tuple[Any, ...] = ()
+        if drv is not None:
+            try:
+                actuation = tuple(drv.actuation_spec())
+            except Exception:  # noqa: BLE001
+                actuation = ()
+        if not actuation and self._actuation:
+            actuation = tuple(self._actuation)
+        names, limits = self._actuator_info()
+        state_resolver = None
+        if drv is not None:
+            try:
+                state_resolver = StateResolver(
+                    drv, actuation=actuation, providers=self._state_providers
+                )
+            except Exception:  # noqa: BLE001
+                state_resolver = None
+        entries: list[dict[str, Any]] = []
+        for record in records or ():
+            rid = str(getattr(record, "id", "") or "")
+            if not rid:
+                continue
+            owner = str(getattr(record, "owner", "") or "")
+            base_model = str(getattr(record, "base_model", "") or "")
+            embodiment = getattr(record, "embodiment", None)
+            servable = bool(getattr(record, "servable", False))
+            contract = getattr(record, "embodiment_config", None)
+            if not isinstance(contract, Mapping):
+                contract = None
+            action_space = "joint"
+            if isinstance(contract, Mapping):
+                try:
+                    from ..station.tasks import parse_action_spans
+
+                    spans = parse_action_spans(contract)
+                    if any(
+                        name == "eef_xyz" or name.endswith("_eef_xyz")
+                        for name, _s, _e in spans
+                    ):
+                        action_space = "eef"
+                except Exception:  # noqa: BLE001
+                    pass
+            action_hz = getattr(record, "action_hz", None)
+            action_hz = float(action_hz) if isinstance(action_hz, (int, float)) and not isinstance(action_hz, bool) and action_hz > 0 else float(self.cfg.policy.action_hz)
+            reasons: list[str] = []
+            warnings: list[str] = []
+            report: dict[str, Any] = {"ok": False, "errors": [], "warnings": []}
+            solver = None
+            if action_space == "eef" and drv is not None:
+                get_solver = getattr(drv, "pose_ik_solver", None)
+                if callable(get_solver):
+                    try:
+                        solver = get_solver()
+                    except Exception:  # noqa: BLE001
+                        solver = None
+            model_state_resolver = state_resolver
+            if contract is None:
+                reasons.append("model has no embodiment_config")
+            else:
+                if action_space == "eef" and solver is not None:
+                    try:
+                        from ..station.eef import EefStateProvider, EefToJointMap
+                        from ..station.tasks import parse_action_spans
+
+                        mapper = EefToJointMap(
+                            solver,
+                            actuation,
+                            action_spans=parse_action_spans(contract),
+                            eef_cfg=getattr(self.cfg.policy, "eef", None),
+                        )
+                        model_state_resolver = StateResolver(
+                            drv,
+                            actuation=actuation,
+                            providers=[*self._state_providers, EefStateProvider(drv, mapper)],
+                        )
+                    except Exception:  # noqa: BLE001
+                        model_state_resolver = state_resolver
+                resolver = ContractResolver(
+                    self.cfg,
+                    drv,
+                    model_state_resolver,
+                    self._camera_manager,
+                    actuation_spec=actuation,
+                    ready=None,
+                )
+                try:
+                    report = resolver.report(
+                        None,
+                        embodiment_config=contract,
+                        model=record,
+                        action_space=action_space,
+                        action_hz=action_hz,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    report = {"ok": False, "errors": [str(exc)], "warnings": []}
+                reasons.extend(report.get("errors") or [])
+                warnings.extend(report.get("warnings") or [])
+            if not servable:
+                reasons.insert(0, "not servable")
+            if action_space == "eef" and drv is not None and solver is None:
+                reasons.append("driver has no local pose IK solver (action_space eef)")
+            # video roles / camera availability
+            from ..config import video_role_map
+
+            role_map = video_role_map(self.cfg)
+            roles: list[str] = []
+            if isinstance(contract, Mapping) and isinstance(contract.get("video"), Mapping):
+                roles = [str(r) for r in contract["video"].keys()]
+            elif isinstance(getattr(record, "cameras", None), (list, tuple)):
+                roles = [str(r) for r in getattr(record, "cameras") or ()]
+            cameras = [
+                {
+                    "role": role,
+                    "configured": role in role_map,
+                    "camera": role_map.get(role),
+                }
+                for role in roles
+            ]
+            compatible = bool(servable and report.get("ok") and not reasons)
+            if not reasons:
+                reasons = []
+            included = bool(servable and compatible_embodiment(embodiment, self.cfg.robot.embodiment))
+            entries.append(
+                {
+                    "id": rid,
+                    "owner": owner,
+                    "base_model": base_model,
+                    "embodiment": embodiment,
+                    "servable": servable,
+                    "cameras": cameras,
+                    "compatible": compatible,
+                    "reasons": reasons,
+                    "warnings": warnings,
+                    "action_space": action_space,
+                    "action_hz": action_hz,
+                    "current": False,
+                    "parts_withheld": bool(getattr(record, "parts_withheld", False)),
+                    "_included": included,
+                }
+            )
+        _ = owned_driver, names, limits
+        return entries
+
     # -- model selection / switching ------------------------------------------------
 
     @staticmethod
@@ -1618,6 +2538,7 @@ class StationService:
             actuation_spec=self._actuation,
             action_width=controller.action_dim,
             camera_manager=self._camera_manager,
+            driver=controller.driver,
         )
 
     def _prepare_policy(
@@ -1646,7 +2567,30 @@ class StationService:
                 controller.action_dim,
                 joint_count=controller.joint_count,
             )
-        space = selection.effective_action_space if selection is not None else "joint"
+        space = (
+            getattr(policy, "action_space", None)
+            or (selection.effective_action_space if selection is not None else None)
+            or getattr(self.cfg.policy, "action_space", "joint")
+            or "joint"
+        )
+        # EEF observation state parts come from local FK through the driver solver.
+        if space == "eef" and state_resolver is not None:
+            mapper = getattr(policy, "eef_mapper", None)
+            if mapper is not None:
+                try:
+                    from ..station.eef import EefStateProvider
+
+                    providers = getattr(state_resolver, "providers", [])
+                    if any(getattr(p, "name", None) == "eef" for p in providers):
+                        state_resolver.providers[:] = [
+                            p for p in providers if getattr(p, "name", None) != "eef"
+                        ]
+                        state_resolver._provider_parts_cache = None
+                    state_resolver.add_provider(EefStateProvider(controller.driver, mapper))
+                    for warning in state_resolver.load_warnings:
+                        self._log("warn", warning)
+                except Exception as exc:  # noqa: BLE001
+                    self._log("warn", f"eef state provider unavailable: {exc}")
         result = resolver.preflight(
             policy,
             embodiment_config=config,
@@ -1664,6 +2608,81 @@ class StationService:
                     f"driver cannot provide state part(s) {missing} required by the model"
                 )
                 result.ok = False
+        # trained_inputs warnings (fine-tune camera aspect / prompt drift; warn only).
+        trained_warnings: list[str] = []
+        trained = getattr(policy, "trained_inputs", None)
+        if not trained and getattr(self, "creds", None) and self.creds.api_key:
+            settings = policy_settings(self.cfg, self.creds)
+            trained = fetch_trained_inputs(settings, getattr(policy, "checkpoint", "") or self.cfg.policy.checkpoint)
+        if trained:
+            from ..config import video_role_map
+
+            role_cameras = video_role_map(self.cfg)
+            camera_sizes: dict[str, tuple[int, int]] = {}
+            for role, cam_name in role_cameras.items():
+                cam = self.cfg.cameras.get(cam_name)
+                if cam is not None:
+                    camera_sizes[role] = (int(cam.width), int(cam.height))
+            prompt = getattr(policy, "prompt", None) or getattr(self.cfg.live, "prompt", "")
+            trained_warnings = trained_input_warnings(
+                trained,
+                getattr(policy, "checkpoint", "") or self.cfg.policy.checkpoint,
+                camera_sizes=camera_sizes,
+                prompt=prompt,
+            )
+            for warning in trained_warnings:
+                result.warnings.append(f"trained_inputs: {warning}")
+        # Layered postprocess (model defaults > station.yaml > device calibration).
+        try:
+            actuator_names = [
+                str(getattr(a, "name", f"actuator{i}"))
+                for i, a in enumerate(self._actuation or controller.actuation)
+            ]
+            limits_arr = controller.limits
+            limits = [[float(limits_arr[i, 0]), float(limits_arr[i, 1])] for i in range(len(limits_arr))]
+            cp = (
+                (selection.checkpoint if selection is not None else None)
+                or getattr(policy, "checkpoint", None)
+                or self.cfg.policy.checkpoint
+            )
+            model_defaults = getattr(policy, "model_postprocess", None)
+            resolved = resolve_postprocess(
+                self.cfg,
+                actuators=actuator_names,
+                limits=limits,
+                checkpoint=cp,
+                model_defaults=model_defaults,
+                device_id=self._device_id(),
+            )
+            if resolved["errors"]:
+                raise ConfigError("; ".join(resolved["errors"]))
+            effective = resolved["effective"]
+            window = effective.get("window") if isinstance(effective.get("window"), Mapping) else {}
+            ready_w = window.get("ready") if window else None
+            span_w = window.get("span") if window else None
+            controller.postprocess_ready = (
+                np.asarray(ready_w, dtype=np.float64) if ready_w is not None else None
+            )
+            controller.postprocess_span = (
+                np.asarray(span_w, dtype=np.float64) if span_w is not None else None
+            )
+            controller.postprocess_max_speed = (
+                float(effective["max_speed"]) if effective.get("max_speed") is not None else None
+            )
+            offset = effective.get("level_offset") or ()
+            controller.postprocess_level_offset = np.asarray(offset, dtype=np.float64)
+            self._policy_postprocess = resolved
+            self._log(
+                "info",
+                f"policy postprocess effective={effective} sources={resolved['sources']}",
+            )
+            for warning in resolved["warnings"]:
+                self._log("warn", f"postprocess: {warning}")
+                result.warnings.append(f"postprocess: {warning}")
+        except ConfigError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self._log("warn", f"postprocess resolution failed: {exc}")
         for warning in result.warnings:
             self._log("warn", f"contract: {warning}")
             if warning.startswith("video_missing:"):
@@ -1676,6 +2695,12 @@ class StationService:
             raise PolicyCompatibilityError("; ".join(result.errors))
         self._contract_warnings = list(result.warnings)
         controller.set_policy(policy)
+        self._log(
+            "info",
+            f"policy obs_window={self.cfg.policy.obs_window} obs_fps={self.cfg.policy.obs_fps} "
+            f"async_prefetch={self.cfg.policy.async_prefetch} sync_above_ms={self.cfg.policy.sync_above_ms} "
+            f"action_space={space}",
+        )
         # Update heartbeat/registration capabilities with runtime details.
         link = self._link
         if link is not None:
@@ -1735,6 +2760,7 @@ class StationService:
                         actuation_spec=self._actuation,
                         action_width=controller.action_dim,
                         camera_manager=self._camera_manager,
+                        driver=controller.driver,
                     )
                 )
                 self._policy = factory()
@@ -1964,6 +2990,20 @@ class StationService:
 
     # -- snapshot ------------------------------------------------------------------
 
+    def _current_prompt(self) -> str:
+        policy = self._policy
+        if policy is not None and hasattr(policy, "prompt"):
+            try:
+                return str(getattr(policy, "prompt") or "")
+            except Exception:  # noqa: BLE001
+                pass
+        live = self.live
+        if live is not None:
+            task = getattr(live, "_task", None)
+            if task is not None:
+                return str(task)
+        return ""
+
     @property
     def state_value(self) -> str:
         controller = self._controller
@@ -2056,6 +3096,13 @@ class StationService:
             "rtt_p95_ms": float(pol_stats.get("rtt_p95_ms", 0.0)),
             "rtt_max_ms": float(pol_stats.get("rtt_max_ms", 0.0)),
             "deadline_miss_pct": float(pol_stats.get("deadline_miss_pct", 0.0)),
+            "mode": str(pol_stats.get("mode", "")),
+            "prefetch_hits": int(pol_stats.get("prefetch_hits", 0)),
+            "prefetch_misses": int(pol_stats.get("prefetch_misses", 0)),
+            "buffer_rows": int(pol_stats.get("buffer_rows", 0)),
+            "install_offset": int(pol_stats.get("install_offset", 0)),
+            "prompt": self._current_prompt(),
+            "task": self._current_prompt(),
         }
         return {
             "t": "state",
@@ -2082,6 +3129,7 @@ class StationService:
                 "dropped_frames": dropped,
                 "policy_errors": policy_errors,
                 "contract_warnings": list(self._contract_warnings),
+                "policy_postprocess": self._postprocess_summary(),
             },
             "platform": platform,
             "policy": policy,
@@ -2441,6 +3489,7 @@ class StationService:
                 "robot": data["robot"],
                 "cameras": data["cameras"],
                 "live": data["live"],
+                "perception": data.get("perception"),
             },
             sort_keys=True,
             default=str,

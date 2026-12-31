@@ -207,10 +207,10 @@ class PolicyRegistry:
 
 
 class ContractPolicyAdapter:
-    """Joint-space DreamLabs adapter opening a :class:`ContractSession`."""
+    """DreamLabs adapter opening a :class:`ContractSession` (joint or EEF head)."""
 
     name = "generic-joint"
-    action_spaces = ("joint",)
+    action_spaces = ("joint", "eef")
 
     def __init__(self, embodiments: tuple[str, ...] = ("*",)) -> None:
         self.embodiments = tuple(embodiments)
@@ -232,8 +232,13 @@ class ContractPolicyAdapter:
         camera_manager: Any = None,
         video_max_age_s: float | None = None,
     ) -> Any:
-        if eef_mapper is not None:
-            raise PolicyCompatibilityError("generic joint policy is joint-space; eef mapping does not apply")
+        space = selection.effective_action_space
+        if space == "eef" and eef_mapper is None:
+            raise PolicyCompatibilityError(
+                "action_space 'eef' needs an explicit EEF->joint mapping (EefToJointMap)"
+            )
+        if eef_mapper is not None and space != "eef":
+            raise PolicyCompatibilityError("eef mapping only applies to action_space 'eef'")
         checkpoint = (selection.checkpoint or cfg.policy.checkpoint or "").strip()
         if not checkpoint:
             raise PolicyCompatibilityError("no checkpoint selected and policy.checkpoint is empty")
@@ -258,6 +263,10 @@ class ContractPolicyAdapter:
             expected_embodiment=getattr(cfg.robot, "embodiment", None),
             camera_manager=camera_manager,
             video_max_age_s=video_max_age_s,
+            action_space=space,
+            action_transform=getattr(cfg.policy, "action_transform", None),
+            eef_cfg=getattr(cfg.policy, "eef", None),
+            eef_mapper=eef_mapper,
         ).open()
 
 
@@ -312,7 +321,7 @@ def open_policy_from_registry(
         eef_mapper=resolved.eef_mapper,
         **kwargs,
     )
-    if resolved.eef_mapper is not None:
+    if resolved.eef_mapper is not None and not getattr(resolved.eef_mapper, "native", False):
         return MappedActionPolicy(policy, resolved.eef_mapper)
     return policy
 

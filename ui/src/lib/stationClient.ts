@@ -9,6 +9,9 @@ import type {
   LogEntry,
   StationConfigResponse,
   StationSnapshot,
+  ModelsResponse,
+  PostprocessInfo,
+  PostprocessCalibrationResult,
 } from './types'
 
 export interface StationView {
@@ -328,6 +331,33 @@ export class StationClient {
 
   restartService() {
     return this.post<{ ok: boolean; state: string; message?: string }>('/api/service/restart', {})
+  }
+
+  listModels(params: { all?: boolean; refresh?: boolean } = {}) {
+    const search = new URLSearchParams()
+    if (params.all) search.set('all', 'true')
+    if (params.refresh) search.set('refresh', 'true')
+    const query = search.toString()
+    return this.request<ModelsResponse>(`/api/models${query ? `?${query}` : ''}`)
+  }
+
+  getPolicyPostprocess() {
+    return this.request<PostprocessInfo>('/api/policy/postprocess')
+  }
+
+  updatePolicyPostprocess(body: Record<string, unknown>) {
+    return this.post<PostprocessInfo>('/api/policy/postprocess', body)
+  }
+
+  calibratePolicyPostprocess(body: { duration_s?: number; apply?: boolean; dry_preview?: boolean; checkpoint?: string | null }) {
+    return this.post<PostprocessCalibrationResult>('/api/policy/postprocess/calibrate', body)
+  }
+
+  deletePostprocessCalibration() {
+    return this.request<{ ok: boolean; deleted: boolean; device_id: string; postprocess: PostprocessInfo }>(
+      '/api/policy/postprocess/calibration',
+      { method: 'DELETE' },
+    )
   }
 }
 
