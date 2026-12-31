@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import time
 from abc import ABC, abstractmethod
 from pathlib import Path
@@ -81,6 +82,8 @@ class V4l2Camera(CameraSource):
         self.width = width
         self.height = height
         self._cap = None
+        self._last_bgr: np.ndarray | None = None
+        self._lock = threading.Lock()
 
     def open(self) -> None:
         if not Path(self.device).exists():
@@ -94,20 +97,37 @@ class V4l2Camera(CameraSource):
             raise CameraError(f"failed to open camera {self.device}")
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
-        self._cap = cap
+        with self._lock:
+            self._cap = cap
+            self._last_bgr = None
 
     def read_jpeg(self) -> bytes | None:
-        if self._cap is None:
-            return None
-        import cv2  # type: ignore
+        with self._lock:
+            if self._cap is None:
+                return None
+            import cv2  # type: ignore
 
-        ok, frame = self._cap.read()
-        if not ok:
-            return None
-        encoded, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-        return buf.tobytes() if encoded else None
+            ok, frame = self._cap.read()
+            if not ok:
+                return None
+            self._last_bgr = frame.copy()
+            encoded, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+            return buf.tobytes() if encoded else None
+
+    def read_rgb(self) -> np.ndarray | None:
+        """Returns the RGB copy of the latest frame (no extra device read)."""
+        with self._lock:
+            if self._last_bgr is None:
+                return None
+            try:
+                import cv2  # type: ignore
+            except ImportError:
+                return None
+            return cv2.cvtColor(self._last_bgr, cv2.COLOR_BGR2RGB)
 
     def close(self) -> None:
-        if self._cap is not None:
-            self._cap.release()
-            self._cap = None
+        with self._lock:
+            self._last_bgr = None
+            if self._cap is not None:
+                self._cap.release()
+                self._cap = None

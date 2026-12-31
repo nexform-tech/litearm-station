@@ -523,14 +523,20 @@ def create_app(
         if name not in service.camera_names():
             raise HTTPException(status_code=404, detail=f"unknown camera: {name}")
         interval = 1.0 / max(0.5, float(camera_fps))
+        # Serve the manager's shared latest frame; tolerate a few preview periods of
+        # capture latency so low-rate cameras still show a steady picture.
+        max_age_s = max(1.0, interval * 4.0)
 
         async def frames():
             try:
-                with service.camera_stream(name) as cam:
+                # Hold a reference only; frames come from the shared manager cache.
+                with service.camera_stream(name):
                     while True:
                         if await request.is_disconnected():
                             break
-                        jpeg = await run_in_threadpool(cam.read_jpeg)
+                        jpeg = await run_in_threadpool(
+                            service.camera_frame_jpeg, name, max_age_s=max_age_s
+                        )
                         if jpeg:
                             yield (
                                 b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "

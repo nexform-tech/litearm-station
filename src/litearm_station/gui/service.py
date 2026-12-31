@@ -430,18 +430,34 @@ class StationService:
         live = self.live
         if live is not None:
             try:
-                errors = dict(live.stats().get("camera_errors") or {})
+                errors.update(dict(live.stats().get("camera_errors") or {}))
             except Exception:  # noqa: BLE001
-                errors = {}
-        return {
-            name: {
+                pass
+        manager = self._camera_manager
+        if manager is not None:
+            try:
+                errors.update(manager.errors())
+            except Exception:  # noqa: BLE001
+                pass
+        status: dict[str, Any] = {}
+        for name, cam in self.cfg.cameras.items():
+            snap = None
+            if manager is not None:
+                latest = getattr(manager, "latest_snapshot", None)
+                if callable(latest):
+                    try:
+                        snap = latest(name)
+                    except Exception:  # noqa: BLE001
+                        snap = None
+            status[name] = {
                 "type": getattr(cam, "type", "") or "auto",
                 "role": getattr(cam, "role", "") or "",
                 "device": getattr(cam, "device", "") or "",
                 "error": errors.get(name, ""),
+                "last_frame_at": snap.wall_time if snap is not None else None,
+                "seq": int(snap.seq) if snap is not None else 0,
             }
-            for name, cam in self.cfg.cameras.items()
-        }
+        return status
 
     def _update_link_capabilities(self) -> None:
         link = self._link
@@ -839,6 +855,7 @@ class StationService:
                     driver=self._drv,
                     device_id=self.cfg.robot.id,
                     command_handler=self.command,
+                    camera_manager=self._camera_manager,
                     log=lambda level, msg: self._log(level, msg, category=self.log_category),
                     lease_guard=self._remote_control_allowed,
                 )
@@ -1624,6 +1641,17 @@ class StationService:
             self._camera_manager = manager
         with manager.camera_stream(name) as cam:
             yield cam
+
+    def camera_frame_jpeg(self, name: str, *, max_age_s: float | None = None) -> bytes | None:
+        """Latest JPEG for ``name`` from the shared camera manager (no direct device read)."""
+        if name not in self.cfg.cameras:
+            raise KeyError(name)
+        manager = self._camera_manager
+        if manager is None:
+            manager = CameraManager(self.cfg, driver=self._drv, background=False)
+            self._camera_manager = manager
+        jpeg, _reason = manager.get_frame(name, max_age_s=max_age_s)
+        return jpeg
 
     # -- platform / config operations for the GUI ----------------------------------
 

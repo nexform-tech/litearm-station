@@ -6,6 +6,9 @@ The bridge is optional and isolated from the control loop:
   assignment) each tick;
 * a dedicated thread captures camera frames (only for cameras a viewer watches) and calls
   ``LiveViewClient.stream(...)`` at ``live.fps``;
+* when a shared ``camera_manager`` is injected the bridge never opens camera devices
+  itself: it holds a subscription per live camera and publishes the manager's latest
+  shared frame, so Live View, GUI previews and model inputs never compete for the device;
 * viewer presses (Start / Stop / Home / Reset / task) are delivered to the station's
   existing ``command()`` entry point, so safety behaviour is identical to local input;
 * any error inside the bridge or client is logged and reported in ``stats()`` but never
@@ -84,6 +87,189 @@ def map_station_state(state_value: str | None) -> str:
     return "idle"
 
 
+def _read_direct_frame(camera: Any) -> Any:
+    """Legacy direct-camera read: RGB ndarray when available, else base64 JPEG."""
+    reader = getattr(camera, "read_rgb", None)
+    if callable(reader):
+        frame = reader()
+        if frame is not None:
+            return frame
+    jpeg = camera.read_jpeg()
+    if jpeg is None:
+        return None
+    return base64.b64encode(jpeg).decode("ascii")
+
+
+def _manager_errors(manager: Any) -> dict[str, str]:
+    getter = getattr(manager, "errors", None)
+    if not callable(getter):
+        return {}
+    try:
+        data = getter()
+    except Exception:  # noqa: BLE001
+        return {}
+    return {str(k): str(v) for k, v in data.items()} if isinstance(data, Mapping) else {}
+
+
+def _manager_error(manager: Any, name: str) -> str:
+    getter = getattr(manager, "camera_error", None)
+    if callable(getter):
+        try:
+            return str(getter(name) or "")
+        except Exception:  # noqa: BLE001
+            return ""
+    return str(_manager_errors(manager).get(name, "") or "")
+
+
+class _CameraFeeds:
+    """Camera frame source used by :class:`LiveViewBridge`.
+
+    Two implementations keep the bridge decoupled from camera ownership:
+    direct cameras (legacy / explicit injection) and shared camera-manager
+    subscriptions.
+    """
+
+    def names(self) -> list[str]:
+        return []
+
+    def open(self, log: Callable[[str, str], None] | None = None) -> None:
+        return None
+
+    def read(self, name: str, *, max_age_s: float | None = None) -> Any | None:
+        return None
+
+    def errors(self) -> dict[str, str]:
+        return {}
+
+    def error(self, name: str) -> str:
+        return ""
+
+    def close(self) -> None:
+        return None
+
+
+class _DirectCameraFeeds(_CameraFeeds):
+    """Owns direct camera instances (legacy path and tests with injected cameras)."""
+
+    def __init__(self, cameras: Mapping[str, Any]) -> None:
+        self._cameras = dict(cameras)
+        self._errors: dict[str, str] = {}
+        self._lock = threading.Lock()
+
+    def names(self) -> list[str]:
+        return list(self._cameras.keys())
+
+    def _set_error(self, name: str, message: str) -> None:
+        with self._lock:
+            if message:
+                self._errors[name] = message
+            else:
+                self._errors.pop(name, None)
+
+    def open(self, log: Callable[[str, str], None] | None = None) -> None:
+        for name, camera in self._cameras.items():
+            try:
+                camera.open()
+            except Exception as exc:  # noqa: BLE001 - one bad camera must not stop the rest
+                self._set_error(name, str(exc))
+                if log is not None:
+                    log("warn", f"live camera {name} failed to open: {exc}")
+
+    def read(self, name: str, *, max_age_s: float | None = None) -> Any | None:
+        camera = self._cameras.get(name)
+        return None if camera is None else _read_direct_frame(camera)
+
+    def errors(self) -> dict[str, str]:
+        with self._lock:
+            return dict(self._errors)
+
+    def error(self, name: str) -> str:
+        with self._lock:
+            return self._errors.get(name, "")
+
+    def close(self) -> None:
+        for camera in self._cameras.values():
+            try:
+                camera.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+class _ManagedCameraFeeds(_CameraFeeds):
+    """Reads Live View frames from a shared camera manager subscription."""
+
+    def __init__(self, manager: Any, names: list[str], *, fps: float | None = None) -> None:
+        self._manager = manager
+        self._names = list(names)
+        self._fps = fps
+        self._subs: dict[str, Any] = {}
+        self._errors: dict[str, str] = {}
+        self._lock = threading.Lock()
+
+    def names(self) -> list[str]:
+        return list(self._names)
+
+    def _set_error(self, name: str, message: str) -> None:
+        with self._lock:
+            if message:
+                self._errors[name] = message
+            else:
+                self._errors.pop(name, None)
+
+    def open(self, log: Callable[[str, str], None] | None = None) -> None:
+        for name in self._names:
+            try:
+                sub = self._manager.subscribe(name, fps=self._fps)
+            except Exception as exc:  # noqa: BLE001 - keep the others / platform online
+                error = str(exc)
+                self._set_error(name, error)
+                if log is not None:
+                    log("warn", f"live camera {name} failed to open: {error}")
+                continue
+            self._subs[name] = sub
+            error = _manager_error(self._manager, name)
+            if error:
+                self._set_error(name, error)
+                if log is not None:
+                    log("warn", f"live camera {name} failed to open: {error}")
+
+    def read(self, name: str, *, max_age_s: float | None = None) -> Any | None:
+        sub = self._subs.get(name)
+        if sub is None:
+            self._set_error(name, _manager_error(self._manager, name))
+            return None
+        payload = sub.latest_live_payload(max_age_s=max_age_s)
+        if payload is None:
+            self._set_error(name, _manager_error(self._manager, name))
+            return None
+        self._set_error(name, "")
+        return payload
+
+    def errors(self) -> dict[str, str]:
+        with self._lock:
+            merged = dict(self._errors)
+        for name, error in _manager_errors(self._manager).items():
+            if name in self._names:
+                merged[name] = error
+        return merged
+
+    def error(self, name: str) -> str:
+        local = ""
+        with self._lock:
+            local = self._errors.get(name, "")
+        return _manager_error(self._manager, name) or local
+
+    def close(self) -> None:
+        with self._lock:
+            subs = list(self._subs.values())
+            self._subs.clear()
+        for sub in subs:
+            try:
+                sub.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 class LiveViewBridge:
     """Thread-safe facade around ``dream.LiveViewClient`` for one station."""
 
@@ -98,6 +284,7 @@ class LiveViewBridge:
         client_factory: Callable[..., Any] | None = None,
         camera_factory: Callable[[str, CameraConfig], Any] | None = None,
         cameras: Mapping[str, Any] | None = None,
+        camera_manager: Any = None,
         log: Callable[[str, str], None] | None = None,
         lease_guard: Callable[[], bool] | None = None,
     ) -> None:
@@ -116,8 +303,20 @@ class LiveViewBridge:
         # Model the station is actually running, as reported to the page.
         self._active_model: tuple[str | None, str | None] = (self.model or None, None)
         self._accepts_selection = _handler_accepts_selection(command_handler)
-        self._cameras: dict[str, Any] = self._build_cameras(cameras)
-        self._camera_names = list(self._cameras.keys())
+        self._manager: Any = None
+        selected = self._selected_cameras()
+        if cameras is None and camera_factory is None and camera_manager is not None and selected:
+            # Shared mode: the manager owns the camera sources; the bridge only subscribes.
+            self._manager = camera_manager
+            self._cameras: dict[str, Any] = {}
+            self._camera_names = selected
+            self._feeds: _CameraFeeds = _ManagedCameraFeeds(
+                camera_manager, selected, fps=self.cfg.live.fps
+            )
+        else:
+            self._cameras = self._build_cameras(cameras)
+            self._camera_names = list(self._cameras.keys())
+            self._feeds = _DirectCameraFeeds(self._cameras)
         self._arm_name, _ = cfg.primary_arm()
 
         self._lock = threading.Lock()
@@ -139,10 +338,13 @@ class LiveViewBridge:
 
     # -- construction helpers ------------------------------------------------------
 
+    def _selected_cameras(self) -> list[str]:
+        return list(self.cfg.live.cameras) or list(self.cfg.cameras.keys())
+
     def _build_cameras(self, override: Mapping[str, Any] | None) -> dict[str, Any]:
         if override is not None:
             return dict(override)
-        selected = list(self.cfg.live.cameras) or list(self.cfg.cameras.keys())
+        selected = self._selected_cameras()
         if not selected:
             fallback_cfg = CameraConfig(device="", role=FALLBACK_CAMERA_NAME, type="fake")
             selected = [FALLBACK_CAMERA_NAME]
@@ -288,12 +490,7 @@ class LiveViewBridge:
             client = self._make_client()
             self._client = client
             client.register_callback(self._on_event, home=True, reset=True, prompt=True)
-            for name, camera in self._cameras.items():
-                try:
-                    camera.open()
-                except Exception as exc:  # noqa: BLE001 - one bad camera must not stop the rest
-                    self._camera_errors[name] = str(exc)
-                    self._log("warn", f"live camera {name} failed to open: {exc}")
+            self._feeds.open(log=self._log)
             period = 1.0 / max(1, int(self.cfg.live.fps))
             next_t = time.monotonic()
             while not self._stop.is_set():
@@ -315,11 +512,7 @@ class LiveViewBridge:
             self._last_error = f"{type(exc).__name__}: {exc}"
             self._log("warn", f"live bridge stopped: {self._last_error}")
         finally:
-            for camera in self._cameras.values():
-                try:
-                    camera.close()
-                except Exception:  # noqa: BLE001
-                    pass
+            self._feeds.close()
             if client is not None:
                 try:
                     client.close()
@@ -328,25 +521,23 @@ class LiveViewBridge:
             self._client = None
 
     def _read_frame(self, camera: Any) -> Any:
-        reader = getattr(camera, "read_rgb", None)
-        if callable(reader):
-            frame = reader()
-            if frame is not None:
-                return frame
-        jpeg = camera.read_jpeg()
-        if jpeg is None:
-            return None
-        return base64.b64encode(jpeg).decode("ascii")
+        return _read_direct_frame(camera)
+
+    def _live_frame_max_age_s(self) -> float:
+        """How old a shared frame may be before Live stops publishing it."""
+        fps = max(1, int(self.cfg.live.fps or 1))
+        return max(2.0 / float(fps), 0.1)
 
     def _publish_once(self, client: Any) -> None:
         stats = client.stats()
         watched = set(stats.get("streams") or [])
+        max_age_s = self._live_frame_max_age_s()
         obs: dict[str, Any] = {}
-        for name, camera in self._cameras.items():
+        for name in self._camera_names:
             if name not in watched:
                 continue
             try:
-                frame = self._read_frame(camera)
+                frame = self._feeds.read(name, max_age_s=max_age_s)
             except Exception as exc:  # noqa: BLE001
                 self._camera_errors[name] = str(exc)
                 frame = None
@@ -354,6 +545,11 @@ class LiveViewBridge:
                 self._last_frames[name] = frame
                 self._frames_captured += 1
                 self._frame_times.append(time.monotonic())
+                self._camera_errors.pop(name, None)
+            else:
+                error = self._feeds.error(name)
+                if error:
+                    self._camera_errors[name] = error
             previous = self._last_frames.get(name)
             if previous is not None:
                 obs[f"video.{name}"] = previous
@@ -548,6 +744,8 @@ class LiveViewBridge:
             status = self._status
             active_model = self._active_model
         connected = bool(client_stats.get("linked")) if isinstance(client_stats, dict) else False
+        camera_errors = self._feeds.errors()
+        camera_errors.update(self._camera_errors)
         return {
             "enabled": True,
             "started": self.started,
@@ -568,6 +766,6 @@ class LiveViewBridge:
             "capture_fps": len(self._frame_times),
             "loops": self._loops,
             "last_error": self._last_error,
-            "camera_errors": dict(self._camera_errors),
+            "camera_errors": camera_errors,
             "client": client_stats,
         }
